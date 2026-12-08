@@ -1,0 +1,90 @@
+/* pn_iap2.h - iAP2 route guidance (what an iPhone sends during CarPlay turn-by-turn) decoded into a nav hint.
+ *
+ * The C twin of sdk/nbte/iap2.py; a host test feeds both the same byte streams and compares the hints.
+ * Framing: link packet FF 5A, u16 length, control, sequence, acknowledge, session, header checksum, payload,
+ * payload checksum (a checksum makes the byte sum zero). Control session message: 40 40, u16 length, u16 id,
+ * then parameters (u16 length with its 4 header bytes, u16 id, data).
+ *
+ * Also the now playing update (current track and its place in the play queue) for the media list (pn_list.h).
+ * Message and parameter numbers are second-hand (docs/carplay-nav.md, docs/media-list-carplay-cluster.md): not yet
+ * confirmed on a recorded session.
+ * Pure: no I/O, no allocation.
+ */
+#ifndef PN_IAP2_H
+#define PN_IAP2_H
+
+#include "qnxmini.h"
+
+#define PN_PENDING_BYTES 4096      /* a link packet longer than this is skipped as damage */
+#define PN_MANEUVERS     32        /* maneuvers remembered; the oldest gives way */
+#define PN_TEXT_BYTES    48
+#define PN_DISTANCE_BYTES 16
+#define PN_TITLE_BYTES   104       /* 25 characters of UTF-8 and the NUL */
+#define PN_TITLES        16        /* played titles remembered by queue index; the oldest gives way */
+
+enum pn_arrow_id { PN_STRAIGHT, PN_SLIGHT_RIGHT, PN_RIGHT, PN_SLIGHT_LEFT, PN_LEFT, PN_UTURN };   /* pn_arrows.h order */
+
+struct pn_maneuver {
+    int used;
+    unsigned index;
+    int has_type, type;
+    int has_angle, exit_angle;     /* degrees clockwise from straight ahead */
+    char road[PN_TEXT_BYTES];      /* road after the maneuver */
+};
+
+struct pn_hint {
+    int arrow;                     /* enum pn_arrow_id */
+    char distance[PN_DISTANCE_BYTES];   /* the phone's own text, e.g. "150" or "1.2" */
+    const char *unit;              /* "km", "mi", "m", "yd", "ft" */
+    char road[PN_TEXT_BYTES];
+};
+
+struct pn_title {
+    int used;
+    unsigned long index;           /* place in the play queue */
+    char text[PN_TITLE_BYTES];
+};
+
+/* The track the phone plays; previous and following are its neighbours in the queue when known, else "". */
+struct pn_track {
+    char title[PN_TITLE_BYTES], artist[PN_TITLE_BYTES];
+    int has_index, has_count;
+    unsigned long index, count;
+    char previous[PN_TITLE_BYTES], following[PN_TITLE_BYTES];
+};
+
+struct pn_session {
+    unsigned char pending[PN_PENDING_BYTES];
+    int pending_length;
+    int have_list;                 /* the phone named a current maneuver */
+    unsigned current;              /* its index */
+    int unit;                      /* -1 unknown */
+    char distance[PN_DISTANCE_BYTES];
+    struct pn_maneuver maneuvers[PN_MANEUVERS];
+    int next_slot;
+    unsigned long packets;         /* link packets with correct checksums */
+    unsigned long guidance_messages;
+    /* now playing: the phone names only the current track, so its neighbours are known once they were played */
+    char title[PN_TITLE_BYTES], artist[PN_TITLE_BYTES];
+    int status;                    /* -1 unknown, 0 stopped */
+    int has_index, has_count;
+    unsigned long index, count;
+    struct pn_title titles[PN_TITLES];
+    int next_title;
+    unsigned long playing_messages;
+};
+
+void pn_session_init(struct pn_session *session);
+
+/* Takes phone-to-accessory bytes in any pieces. */
+void pn_feed(struct pn_session *session, const unsigned char *data, int length);
+
+/* 1 and the hint to show now, or 0: nothing to show or the current maneuver is not known yet. Never guessed. */
+int pn_hint(const struct pn_session *session, struct pn_hint *hint);
+
+/* 1 and the track to show now, or 0: nothing plays or the title is not known. Never guessed. */
+int pn_track(const struct pn_session *session, struct pn_track *track);
+
+int pn_arrow_of(int type, int has_angle, int exit_angle);
+
+#endif

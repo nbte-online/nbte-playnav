@@ -1,0 +1,106 @@
+/* core_host.c - host CLI around pn_iap2.c / pn_nav.c for tests/test_playnav.py and tools/screen_review.py:
+ *   core_host decode CHUNK < stream      the hint after every CHUNK bytes, one line each ("-" = none)
+ *   core_host media CHUNK < stream       the media list arguments after every CHUNK bytes ("-" = no track)
+ *   core_host show TARGET ARROW DISTANCE UNIT [text]      the HudSend arguments, space separated
+ *   core_host hide TARGET
+ *   core_host screen ENABLED TARGET AGE MESSAGES SENT FAILED RESULT MEDIA TITLE INDEX COUNT [ARROW DISTANCE UNIT ROAD SHOWN]
+ *                    TITLE "" = no track; INDEX -1 = no place in the queue
+ */
+#include "pn_nav.h"
+#include "pn_list.h"
+
+static char g_args[PN_MAX_ARGS][PN_ARG_BYTES];
+
+static int print_args(int count)
+{
+    int i;
+    if (count < 0) { printf("bad target\n"); return 1; }
+    for (i = 0; i < count; i++)
+        printf("%s%s", i ? " " : "", g_args[i]);
+    printf("\n");
+    return 0;
+}
+
+static void fill_hint(struct pn_hint *hint, char **argv)
+{
+    memset(hint, 0, sizeof *hint);
+    hint->arrow = (int)strtol(argv[0], 0, 10);
+    snprintf(hint->distance, sizeof hint->distance, "%s", argv[1]);
+    hint->unit = argv[2];
+}
+
+int main(int argc, char **argv)
+{
+    struct pn_hint hint;
+    if (argc == 3 && !strcmp(argv[1], "decode")) {
+        static struct pn_session session;
+        unsigned char chunk[4096];
+        size_t size = (size_t)strtol(argv[2], 0, 10), got;
+        pn_session_init(&session);
+        while ((got = fread(chunk, 1, size, stdin)) > 0) {
+            pn_feed(&session, chunk, (int)got);
+            if (pn_hint(&session, &hint))
+                printf("%s %s %s|%s\n", pn_arrow_text(hint.arrow), hint.distance, hint.unit, hint.road);
+            else
+                printf("-\n");
+        }
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "media")) {
+        static struct pn_session session;
+        static char list[PN_LIST_ARGS][PN_LIST_ARG_BYTES];
+        struct pn_track track;
+        unsigned char chunk[4096];
+        size_t size = (size_t)strtol(argv[2], 0, 10), got;
+        pn_session_init(&session);
+        while ((got = fread(chunk, 1, size, stdin)) > 0) {
+            pn_feed(&session, chunk, (int)got);
+            if (pn_track(&session, &track)) {
+                pn_track_args(&track, list);
+                printf("%s %s %s\n", list[0], list[1], list[2]);
+            } else {
+                printf("-\n");
+            }
+        }
+        pn_track_args(0, list);
+        printf("%s %s %s\n", list[0], list[1], list[2]);
+        return 0;
+    }
+    if ((argc == 6 || argc == 7) && !strcmp(argv[1], "show")) {
+        fill_hint(&hint, argv + 3);
+        return print_args(pn_show_args(argv[2], &hint, argc == 7, g_args));
+    }
+    if (argc == 3 && !strcmp(argv[1], "hide"))
+        return print_args(pn_hide_args(argv[2], g_args));
+    if ((argc == 13 || argc == 18) && !strcmp(argv[1], "screen")) {
+        static struct pn_track track;
+        struct pn_view view;
+        char text[PN_SCREEN_BYTES];
+        view.enabled = (int)strtol(argv[2], 0, 10);
+        view.target = argv[3];
+        view.age_s = strtol(argv[4], 0, 10);
+        view.guidance_messages = (unsigned long)strtol(argv[5], 0, 10);
+        view.sent = (unsigned long)strtol(argv[6], 0, 10);
+        view.failed = (unsigned long)strtol(argv[7], 0, 10);
+        view.last_result = argv[8];
+        view.hint = 0;
+        view.shown = 0;
+        view.media = (int)strtol(argv[9], 0, 10);
+        snprintf(track.title, sizeof track.title, "%s", argv[10]);
+        track.has_index = track.has_count = strtol(argv[11], 0, 10) >= 0;
+        track.index = (unsigned long)strtol(argv[11], 0, 10);
+        track.count = (unsigned long)strtol(argv[12], 0, 10);
+        view.track = track.title[0] ? &track : 0;
+        if (argc == 18) {
+            fill_hint(&hint, argv + 13);
+            snprintf(hint.road, sizeof hint.road, "%s", argv[16]);
+            view.hint = &hint;
+            view.shown = (int)strtol(argv[17], 0, 10);
+        }
+        pn_screen(&view, text, sizeof text);
+        printf("%s", text);
+        return 0;
+    }
+    printf("usage: core_host decode CHUNK | show TARGET ARROW DISTANCE UNIT [text] | hide TARGET | screen ...\n");
+    return 64;
+}

@@ -1,0 +1,6 @@
+{
+    "review": [
+        ["python3", "tools/screen_review.py", "--check", "../../docs/img/playnav-screen-0.2.0.png"],
+        ["python3", "tools/media_review.py", "--check", "../../docs/img/playnav-media-hud.png"]
+    ]
+}

@@ -1,0 +1,396 @@
+/* pn_iap2.c - see pn_iap2.h. */
+#include "pn_iap2.h"
+
+#define LINK_HEADER 9
+#define SYN 0x80                   /* control byte: link (re)synchronisation */
+
+#define ROUTE_GUIDANCE_UPDATE 0x5201
+#define MANEUVER_UPDATE       0x5202
+#define NOW_PLAYING_UPDATE    0x5001
+
+/* RouteGuidanceUpdate parameters */
+#define DISTANCE_TO_MANEUVER_TEXT 11
+#define DISTANCE_TO_MANEUVER_UNIT 12
+#define MANEUVER_LIST             13
+/* ManeuverUpdate parameters */
+#define MANEUVER_INDEX 1
+#define MANEUVER_TYPE  3
+#define ROAD_AFTER     4
+#define EXIT_ANGLE     11
+
+/* NowPlayingUpdate: two groups, each a parameter list of its own */
+#define MEDIA_ITEM 0
+#define PLAYBACK   1
+#define ITEM_TITLE  1
+#define ITEM_ARTIST 12
+#define PLAYBACK_STATUS      0
+#define PLAYBACK_QUEUE_INDEX 2
+#define PLAYBACK_QUEUE_COUNT 3
+#define STOPPED 0
+
+#define SLIGHT_FROM 20             /* degrees off straight ahead */
+#define TURN_FROM   65
+#define UTURN_FROM  165
+
+static const char *const g_units[] = { "km", "mi", "m", "yd", "ft" };
+#define UNIT_COUNT ((int)(sizeof g_units / sizeof g_units[0]))
+
+static unsigned u16(const unsigned char *at) { return (unsigned)at[0] << 8 | at[1]; }
+
+static unsigned byte_sum(const unsigned char *data, int length)
+{
+    unsigned sum = 0;
+    while (length-- > 0)
+        sum += *data++;
+    return sum & 0xFF;
+}
+
+static unsigned long number(const unsigned char *data, int length)
+{
+    unsigned long value = 0;
+    while (length-- > 0)
+        value = value << 8 | *data++;
+    return value;
+}
+
+static int angle(const unsigned char *data, int length)
+{
+    long value = length > 0 && (data[0] & 0x80) ? -1 : 0;
+    while (length-- > 0)
+        value = (long)((unsigned long)value << 8 | *data++);
+    return (int)value;
+}
+
+static void text(char *out, int capacity, const unsigned char *data, int length)
+{
+    int n = 0;
+    while (n < length && n < capacity - 1 && data[n])
+        n++;
+    memcpy(out, data, (size_t)n);
+    out[n] = 0;
+}
+
+int pn_arrow_of(int type, int has_angle, int exit_angle)
+{
+    int turn;
+    switch (type) {
+    case 1: case 20: case 47: return PN_LEFT;
+    case 2: case 21: case 48: return PN_RIGHT;
+    case 49: return PN_SLIGHT_LEFT;
+    case 50: return PN_SLIGHT_RIGHT;
+    case 4: case 18: case 26: return PN_UTURN;
+    case 51: return PN_STRAIGHT;
+    }
+    if (!has_angle)
+        return PN_STRAIGHT;
+    turn = exit_angle < 0 ? -exit_angle : exit_angle;
+    if (turn < SLIGHT_FROM)
+        return PN_STRAIGHT;
+    if (turn >= UTURN_FROM)
+        return PN_UTURN;
+    if (exit_angle > 0)
+        return turn >= TURN_FROM ? PN_RIGHT : PN_SLIGHT_RIGHT;
+    return turn >= TURN_FROM ? PN_LEFT : PN_SLIGHT_LEFT;
+}
+
+static void forget_route(struct pn_session *session)
+{
+    session->have_list = 0;
+    session->unit = -1;
+    session->distance[0] = 0;
+    memset(session->maneuvers, 0, sizeof session->maneuvers);
+    session->next_slot = 0;
+}
+
+static void forget_playing(struct pn_session *session)
+{
+    session->title[0] = session->artist[0] = 0;
+    session->status = -1;
+    session->has_index = session->has_count = 0;
+    memset(session->titles, 0, sizeof session->titles);
+    session->next_title = 0;
+}
+
+void pn_session_init(struct pn_session *session)
+{
+    memset(session, 0, sizeof *session);
+    session->unit = -1;
+    session->status = -1;
+}
+
+static struct pn_maneuver *maneuver_slot(struct pn_session *session, unsigned index)
+{
+    struct pn_maneuver *slot;
+    int i;
+    for (i = 0; i < PN_MANEUVERS; i++)
+        if (session->maneuvers[i].used && session->maneuvers[i].index == index)
+            return &session->maneuvers[i];
+    slot = &session->maneuvers[session->next_slot];
+    session->next_slot = (session->next_slot + 1) % PN_MANEUVERS;
+    memset(slot, 0, sizeof *slot);
+    slot->used = 1;
+    slot->index = index;
+    return slot;
+}
+
+/* 1 when every parameter length stays inside the body. */
+static int parameters_fit(const unsigned char *body, int length)
+{
+    int at = 0;
+    while (at < length) {
+        int size;
+        if (at + 4 > length)
+            return 0;
+        size = (int)u16(body + at);
+        if (size < 4 || at + size > length)
+            return 0;
+        at += size;
+    }
+    return 1;
+}
+
+static void apply_route_update(struct pn_session *session, const unsigned char *body, int length)
+{
+    int at;
+    for (at = 0; at < length; at += (int)u16(body + at)) {
+        const unsigned char *data = body + at + 4;
+        int size = (int)u16(body + at) - 4;
+        switch (u16(body + at + 2)) {
+        case DISTANCE_TO_MANEUVER_TEXT:
+            text(session->distance, sizeof session->distance, data, size);
+            break;
+        case DISTANCE_TO_MANEUVER_UNIT:
+            session->unit = (int)number(data, size);
+            break;
+        case MANEUVER_LIST:
+            session->have_list = size >= 2;
+            if (session->have_list)
+                session->current = u16(data);
+            break;
+        }
+    }
+}
+
+static void apply_maneuver_update(struct pn_session *session, const unsigned char *body, int length)
+{
+    struct pn_maneuver *maneuver = 0;
+    int at;
+    for (at = 0; at < length; at += (int)u16(body + at))
+        if (u16(body + at + 2) == MANEUVER_INDEX)
+            maneuver = maneuver_slot(session, (unsigned)number(body + at + 4, (int)u16(body + at) - 4));
+    if (!maneuver)
+        return;
+    for (at = 0; at < length; at += (int)u16(body + at)) {
+        const unsigned char *data = body + at + 4;
+        int size = (int)u16(body + at) - 4;
+        switch (u16(body + at + 2)) {
+        case MANEUVER_TYPE:
+            maneuver->has_type = 1;
+            maneuver->type = (int)number(data, size);
+            break;
+        case EXIT_ANGLE:
+            maneuver->has_angle = 1;
+            maneuver->exit_angle = angle(data, size);
+            break;
+        case ROAD_AFTER:
+            text(maneuver->road, sizeof maneuver->road, data, size);
+            break;
+        }
+    }
+}
+
+/* The parameter `wanted` of a list that fits: its data and *size, or 0. The last one wins, as in a Python dict. */
+static const unsigned char *find_parameter(const unsigned char *body, int length, unsigned wanted, int *size)
+{
+    const unsigned char *found = 0;
+    int at;
+    for (at = 0; at < length; at += (int)u16(body + at))
+        if (u16(body + at + 2) == wanted) {
+            found = body + at + 4;
+            *size = (int)u16(body + at) - 4;
+        }
+    return found;
+}
+
+static const char *filed_title(const struct pn_session *session, unsigned long index)
+{
+    int i;
+    for (i = 0; i < PN_TITLES; i++)
+        if (session->titles[i].used && session->titles[i].index == index)
+            return session->titles[i].text;
+    return "";
+}
+
+static void file_title(struct pn_session *session)
+{
+    struct pn_title *slot = 0;
+    int i;
+    for (i = 0; i < PN_TITLES; i++)
+        if (session->titles[i].used && session->titles[i].index == session->index)
+            slot = &session->titles[i];
+    if (!slot) {
+        slot = &session->titles[session->next_title];
+        session->next_title = (session->next_title + 1) % PN_TITLES;
+    }
+    slot->used = 1;
+    slot->index = session->index;
+    snprintf(slot->text, sizeof slot->text, "%s", session->title);
+}
+
+/* 1 when the message could be read. A title is filed under a queue index only when both came in this message. */
+static int apply_now_playing(struct pn_session *session, const unsigned char *body, int length)
+{
+    int item_size = 0, playback_size = 0, size = 0, index_here;
+    const unsigned char *item = find_parameter(body, length, MEDIA_ITEM, &item_size);
+    const unsigned char *playback = find_parameter(body, length, PLAYBACK, &playback_size);
+    const unsigned char *data;
+    if ((item && !parameters_fit(item, item_size)) || (playback && !parameters_fit(playback, playback_size)))
+        return 0;
+    if (!item)
+        item_size = 0;
+    if (!playback)
+        playback_size = 0;
+    if ((data = find_parameter(playback, playback_size, PLAYBACK_QUEUE_COUNT, &size)) != 0) {
+        unsigned long count = number(data, size);
+        if (!session->has_count || count != session->count) {
+            memset(session->titles, 0, sizeof session->titles);
+            session->next_title = 0;
+        }
+        session->has_count = 1;
+        session->count = count;
+    }
+    data = find_parameter(playback, playback_size, PLAYBACK_QUEUE_INDEX, &size);
+    index_here = data != 0;
+    if (data) {
+        session->has_index = 1;
+        session->index = number(data, size);
+    }
+    if ((data = find_parameter(playback, playback_size, PLAYBACK_STATUS, &size)) != 0)
+        session->status = (int)number(data, size);
+    if ((data = find_parameter(item, item_size, ITEM_TITLE, &size)) != 0) {
+        text(session->title, sizeof session->title, data, size);
+        if (index_here)
+            file_title(session);
+    }
+    if ((data = find_parameter(item, item_size, ITEM_ARTIST, &size)) != 0)
+        text(session->artist, sizeof session->artist, data, size);
+    return 1;
+}
+
+static void take_packet(struct pn_session *session, unsigned control, const unsigned char *payload, int length)
+{
+    unsigned message;
+    session->packets++;
+    if (control & SYN) {
+        forget_route(session);
+        forget_playing(session);
+        return;
+    }
+    if (length < 6 || payload[0] != 0x40 || payload[1] != 0x40 || (int)u16(payload + 2) != length)
+        return;
+    if (!parameters_fit(payload + 6, length - 6))
+        return;                                 /* a message we cannot read changes nothing */
+    message = u16(payload + 4);
+    if (message == ROUTE_GUIDANCE_UPDATE)
+        apply_route_update(session, payload + 6, length - 6);
+    else if (message == MANEUVER_UPDATE)
+        apply_maneuver_update(session, payload + 6, length - 6);
+    else if (message == NOW_PLAYING_UPDATE) {
+        session->playing_messages += (unsigned long)apply_now_playing(session, payload + 6, length - 6);
+        return;
+    } else
+        return;
+    session->guidance_messages++;
+}
+
+static void drop(struct pn_session *session, int count)
+{
+    session->pending_length -= count;
+    memmove(session->pending, session->pending + count, (size_t)session->pending_length);
+}
+
+/* Takes whole packets off the front of pending; returns when more bytes are needed. */
+static void take_pending(struct pn_session *session)
+{
+    for (;;) {
+        unsigned char *p = session->pending;
+        int start = 0, length;
+        while (start + 1 < session->pending_length && !(p[start] == 0xFF && p[start + 1] == 0x5A))
+            start++;
+        if (start + 1 >= session->pending_length) {            /* no start mark: keep a trailing FF only */
+            int keep = session->pending_length > 0 && p[session->pending_length - 1] == 0xFF;
+            drop(session, session->pending_length - keep);
+            return;
+        }
+        drop(session, start);
+        if (session->pending_length < LINK_HEADER)
+            return;
+        length = (int)u16(p + 2);
+        if (byte_sum(p, LINK_HEADER) || length < LINK_HEADER || length == LINK_HEADER + 1
+                || length > PN_PENDING_BYTES) {
+            drop(session, 2);
+            continue;
+        }
+        if (session->pending_length < length)
+            return;
+        if (length > LINK_HEADER && byte_sum(p + LINK_HEADER, length - LINK_HEADER)) {
+            drop(session, 2);
+            continue;
+        }
+        take_packet(session, p[4], p + LINK_HEADER, length > LINK_HEADER ? length - LINK_HEADER - 1 : 0);
+        drop(session, length);
+    }
+}
+
+void pn_feed(struct pn_session *session, const unsigned char *data, int length)
+{
+    while (length > 0) {
+        int room = PN_PENDING_BYTES - session->pending_length;
+        int take = length < room ? length : room;
+        memcpy(session->pending + session->pending_length, data, (size_t)take);
+        session->pending_length += take;
+        data += take;
+        length -= take;
+        take_pending(session);
+    }
+}
+
+int pn_hint(const struct pn_session *session, struct pn_hint *hint)
+{
+    int i;
+    if (!session->have_list || session->unit < 0 || session->unit >= UNIT_COUNT || !session->distance[0])
+        return 0;
+    for (i = 0; i < PN_MANEUVERS; i++) {
+        const struct pn_maneuver *maneuver = &session->maneuvers[i];
+        if (!maneuver->used || maneuver->index != session->current)
+            continue;
+        if (!maneuver->has_type)
+            return 0;
+        hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
+        snprintf(hint->distance, sizeof hint->distance, "%s", session->distance);
+        hint->unit = g_units[session->unit];
+        snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
+        return 1;
+    }
+    return 0;
+}
+
+int pn_track(const struct pn_session *session, struct pn_track *track)
+{
+    int filed;
+    if (!session->title[0] || session->status == STOPPED)
+        return 0;
+    memset(track, 0, sizeof *track);
+    snprintf(track->title, sizeof track->title, "%s", session->title);
+    snprintf(track->artist, sizeof track->artist, "%s", session->artist);
+    track->has_index = session->has_index;
+    track->index = session->index;
+    track->has_count = session->has_count;
+    track->count = session->count;
+    filed = session->has_index && !strcmp(filed_title(session, session->index), session->title);
+    if (filed && session->index > 0)
+        snprintf(track->previous, sizeof track->previous, "%s", filed_title(session, session->index - 1));
+    if (filed)
+        snprintf(track->following, sizeof track->following, "%s", filed_title(session, session->index + 1));
+    return 1;
+}

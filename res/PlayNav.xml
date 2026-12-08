@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PlayNav: "CarPlay Hints" in the Media/Radio menu, next to the sources (applicationType "Multimedia": the row
+     goes to the menu of the Media tile; "VehicleInformation" puts it in My Vehicle). Ids shared with
+     src/playnav_app.cpp. -->
+<pluginApps>
+  <pluginApp applicationType="Multimedia" applicationWeight="214" text="CarPlay Hints">
+    <entryButton id="3" action="20" />
+    <actions>
+      <hmiAction id="20" target="300" />
+      <raAction id="41" />
+      <raAction id="42" />
+      <hmiAction id="13" target="310" />
+      <hmiAction id="14" target="320" />
+    </actions>
+    <models>
+      <raDataModel id="71" />
+      <raDataModel id="72" />
+      <raDataModel id="73" />
+      <raDataModel id="74" />
+      <raDataModel id="75" />
+      <raDataModel id="76" />
+      <raDataModel id="77" />
+      <raDataModel id="78" />
+    </models>
+    <events>
+      <!-- shows the app's screen; triggered by the dev hook (state file "open"), see playnav_app.cpp -->
+      <focusEvent id="60" target="300" />
+    </events>
+    <hmiStates>
+      <hmiState id="300" text="CarPlay Hints">
+        <components>
+          <label id="371" model="71" text="Hints on cluster"><properties><property id="2" value="false"/></properties></label>
+          <button id="301" action="41" text="Hints on / off" />
+          <button id="303" action="42" text="Media list on / off" />
+          <button id="304" action="14" text="Status" />
+          <button id="302" action="13" text="How it works" />
+          <label id="378" model="78" text="PlayNav"><properties><property id="2" value="false"/></properties></label>
+        </components>
+      </hmiState>
+      <hmiState id="320" parentId="300" text="Status">
+        <components>
+          <label id="372" model="72" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="373" model="73" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="374" model="74" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="375" model="75" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="376" model="76" text=" "><properties><property id="2" value="false"/></properties></label>
+          <label id="377" model="77" text=" "><properties><property id="2" value="false"/></properties></label>
+        </components>
+      </hmiState>
+      <hmiState id="310" parentId="300" text="How it works">
+        <components>
+          <label id="381" text="CarPlay maps send the next turn;" />
+          <label id="382" text="PlayNav shows it as an arrow and" />
+          <label id="383" text="a distance on the cluster and HUD." />
+          <label id="384" text="Media list: the playing track" />
+          <label id="385" text="on the cluster (off at first)." />
+          <label id="387" text="Needs the phone data hook." />
+        </components>
+      </hmiState>
+    </hmiStates>
+  </pluginApp>
+</pluginApps>
