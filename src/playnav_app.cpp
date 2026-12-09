@@ -19,7 +19,7 @@
 #include "nbte_apps.hpp"
 #include "nbte_dev.hpp"
 
-#define PN_APP_VERSION "0.2.0"
+#define PN_APP_VERSION "0.2.1"
 
 namespace {
 

@@ -1,6 +1,6 @@
 /* playnav.c - CarPlay turn-by-turn hints on the instrument cluster and head-up display: the head unit side.
  *
- * iPhone --iAP2 route guidance--> head unit's iAP2 process --(a hook, not part of this app yet: docs/carplay-nav.md)-->
+ * iPhone --iAP2 route guidance--> head unit's iAP2 process --(a hook; NOT BUILT, see below)-->
  * the file <state>/stream (phone-to-accessory bytes, appended) --> this daemon: decode (pn_iap2.c), and for every
  * new hint run hudsend (apps/hudsend) with the HUDTerminal messages (pn_nav.c). The display firmware draws the
  * arrow and the distance itself, the same way it does for the stock navigation.
@@ -22,13 +22,21 @@
  * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, playnav.log, and two switches:
  *   off    exists = hints are switched off (the screen's button creates and removes it)
  *   media  exists = the media list is switched on (the screen's second button; media=on creates it at start)
+ *   hud    exists = a hint is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
  *   hold   exists = screen.txt is left alone (tools/screen_review.py in the emulator; nothing creates it on a car)
  * The stream file is emptied once it is read to its end and has grown past 256 KB.
+ *
+ * NOT BUILT (T12.4): the hook that fills <state>/stream. The stock head unit never asks the iPhone for route
+ * guidance, so without a hook in its iAP2 process (mm-ipod) the stream stays empty and this daemon shows nothing.
+ * That hook is not implemented in this repo yet, so the app is marked development=yes and the installer does not
+ * offer it. A public third-party hook exists (st1ng/nbtevo-carplay-advanced); installing it on one's own car is
+ * the owner's decision, not this project's. This daemon is a plain reader of the stream, so it works unchanged if
+ * such a stream is ever provided.
  */
 #include "pn_nav.h"
 #include "pn_list.h"
 
-#define PN_VERSION "0.2.0"
+#define PN_VERSION "0.2.1"
 #define POLL_US 200000
 #define STREAM_LIMIT (256 * 1024)
 #define RETRY_S 3                    /* wait this long after a failed send */
@@ -272,22 +280,49 @@ static int same_hint(const struct pn_hint *a, const struct pn_hint *b)
 }
 
 /* Brings the displays to the wanted hint (0 = none); a failed send is tried again after RETRY_S. */
+/* The HUD tachometer (apps/hudtach) draws in the same nav area and gives way while the state file "hud" exists:
+ * set before the first hint goes out (with a pause for a tachometer frame already on its way), removed after the
+ * hint is hidden. The cluster-only target leaves the HUD alone. */
+static void hud_claim(int on)
+{
+    char path[200];
+    int fd;
+    if (!strcmp(g_target, "cluster"))
+        return;
+    path_in_state(path, sizeof path, "hud");
+    if (!on) {
+        unlink(path);
+        return;
+    }
+    fd = open(path, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0)
+        close(fd);
+    if (access("/dev/shmem/hudtach/hudtach.pid", 0) == 0)
+        usleep(300000);
+}
+
 static void show(const struct pn_hint *wanted)
 {
     if ((long)time(0) < g_retry_at)
         return;
     if (!wanted) {
-        if (g_shown && send_args(pn_hide_args(g_target, g_args), "hide"))
+        if (g_shown && send_args(pn_hide_args(g_target, g_args), "hide")) {
             g_shown = 0;
+            hud_claim(0);
+        }
         return;
     }
     if (g_shown && same_hint(wanted, &g_shown_hint))
         return;
+    if (!g_shown)
+        hud_claim(1);
     /* The arrow on the display stays; only the texts change. */
     if (g_shown && wanted->arrow == g_shown_hint.arrow) {
         if (!send_args(pn_show_args(g_target, wanted, 1, g_args), "distance"))
             return;
     } else if (!send_args(pn_show_args(g_target, wanted, 0, g_args), "arrow")) {
+        if (!g_shown)
+            hud_claim(0);
         return;
     }
     g_shown = 1;
@@ -433,6 +468,7 @@ static int cmd_serve(void)
     snprintf(text, sizeof text, "%d\n", (int)getpid());
     write_whole(path, text);
     load_config();
+    hud_claim(0);                    /* left over from a run that did not end cleanly */
     pn_session_init(&g_session);
     if (g_media) {
         path_in_state(path, sizeof path, "media");
