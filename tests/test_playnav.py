@@ -258,6 +258,8 @@ class Daemon(unittest.TestCase):
         first = steps[0]
         self.wait(lambda: len(self.sent()) == 1, "no arrow")
         self.assertEqual(self.sent()[0], arguments_of(nav.show_messages(first[0], first[1], first[2], "both")))
+        hud = os.path.join(self.state, "hud")
+        self.assertTrue(os.path.exists(hud), "no HUD claim while the hint is shown")   # apps/hudtach gives way
         self.wait(lambda: "Next: %s, %s %s" % (ARROW_TEXT[first[0]], first[1], first[2]) in self.screen()
                   and "Sent 1, failed 0, shown" in self.screen(), "screen without the hint")
         with open(os.path.join(self.state, "off"), "w"):
@@ -265,12 +267,20 @@ class Daemon(unittest.TestCase):
         self.wait(lambda: len(self.sent()) == 2, "no hide when switched off")
         self.assertEqual(self.sent()[1], arguments_of(nav.hide_messages("both")))
         self.wait(lambda: "Hints on cluster: off" in self.screen(), "screen still on")
+        self.assertFalse(os.path.exists(hud), "HUD claim left after the hide")
         os.unlink(os.path.join(self.state, "off"))
         self.wait(lambda: len(self.sent()) == 3, "no arrow when switched on again")
         self.assertEqual(self.sent()[2], self.sent()[0])
         self.process.send_signal(signal.SIGTERM)
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(self.sent()[3], arguments_of(nav.hide_messages("both")))
+        self.assertFalse(os.path.exists(hud), "HUD claim left after the stop")
+
+    def test_cluster_only_leaves_the_hud_alone(self):
+        self.start(target="cluster")
+        self.feed(iap2.demo_stream(list(nav.DEMO_ROUTE)[:1]))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "hud")))
 
     def test_whole_demo_route_matches_the_python_session(self):
         self.start(target="cluster")
