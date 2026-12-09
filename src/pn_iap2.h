@@ -5,6 +5,9 @@
  * payload checksum (a checksum makes the byte sum zero). Control session message: 40 40, u16 length, u16 id,
  * then parameters (u16 length with its 4 header bytes, u16 id, data).
  *
+ * Beyond the Python twin (PlayNav 0.3): the route state, why there is no hint (pn_why), and the lane sets of
+ * LaneGuidanceInformation (0x5204) with the lane row the phone shows now (pn_lanes). pn_hint stays the twin's.
+ *
  * Also the now playing update (current track and its place in the play queue) for the media list (pn_list.h).
  * Message and parameter numbers are second-hand (docs/carplay-nav.md, docs/media-list-carplay-cluster.md): not yet
  * confirmed on a recorded session.
@@ -21,6 +24,17 @@
 #define PN_DISTANCE_BYTES 16
 #define PN_TITLE_BYTES   104       /* 25 characters of UTF-8 and the NUL */
 #define PN_TITLES        16        /* played titles remembered by queue index; the oldest gives way */
+#define PN_LANE_SETS     8         /* lane sets remembered by index; the oldest gives way */
+#define PN_LANES         8         /* lanes of one set, left to right */
+#define PN_LANE_ANGLES   4
+
+/* RouteGuidanceUpdate route state (iAP2): -1 not sent yet */
+enum pn_route_state { PN_NO_ROUTE_SET, PN_ROUTE_SET, PN_ARRIVED, PN_LOADING, PN_LOCATING, PN_REROUTING,
+                      PN_PROCEED_TO_ROUTE };
+/* Lane status (iAP2 LaneInformation) */
+enum pn_lane_status { PN_LANE_NOT_GOOD, PN_LANE_GOOD, PN_LANE_PREFERRED };
+/* Why pn_hint has nothing, or PN_WHY_HINT when it has one */
+enum pn_why { PN_WHY_HINT, PN_WHY_NOTHING, PN_WHY_GAP, PN_WHY_WAITING, PN_WHY_ARRIVED };
 
 enum pn_arrow_id { PN_STRAIGHT, PN_SLIGHT_RIGHT, PN_RIGHT, PN_SLIGHT_LEFT, PN_LEFT, PN_UTURN };   /* pn_arrows.h order */
 
@@ -37,6 +51,20 @@ struct pn_hint {
     char distance[PN_DISTANCE_BYTES];   /* the phone's own text, e.g. "150" or "1.2" */
     const char *unit;              /* "km", "mi", "m", "yd", "ft" */
     char road[PN_TEXT_BYTES];
+};
+
+struct pn_lane {
+    int position, status;          /* enum pn_lane_status */
+    int angle_count;
+    int angles[PN_LANE_ANGLES];    /* degrees clockwise from straight ahead */
+    int has_highlight, highlight;  /* the angle to take in this lane */
+};
+
+struct pn_lane_set {
+    int used;
+    unsigned index;
+    int count;
+    struct pn_lane lanes[PN_LANES];   /* sorted by position */
 };
 
 struct pn_title {
@@ -62,6 +90,13 @@ struct pn_session {
     char distance[PN_DISTANCE_BYTES];
     struct pn_maneuver maneuvers[PN_MANEUVERS];
     int next_slot;
+    int route_seen;                /* a route guidance update came in this session */
+    int route_state;               /* enum pn_route_state, -1 not sent */
+    int has_lane_index, lane_showing;
+    unsigned lane_index;           /* the lane set the phone shows now */
+    struct pn_lane_set lane_sets[PN_LANE_SETS];
+    int next_lane_set;
+    unsigned long syncs;           /* link resynchronisations: each one starts a new session */
     unsigned long packets;         /* link packets with correct checksums */
     unsigned long guidance_messages;
     /* now playing: the phone names only the current track, so its neighbours are known once they were played */
@@ -81,6 +116,14 @@ void pn_feed(struct pn_session *session, const unsigned char *data, int length);
 
 /* 1 and the hint to show now, or 0: nothing to show or the current maneuver is not known yet. Never guessed. */
 int pn_hint(const struct pn_session *session, struct pn_hint *hint);
+
+/* Why pn_hint gives nothing now: arrived (hide at once), gap (no maneuver list, or a route state between two
+ * routes: loading, locating, rerouting, no route), waiting (the current maneuver is named but not described yet),
+ * nothing (no route guidance at all). PN_WHY_HINT when pn_hint has a hint and the route is not finished. */
+int pn_why(const struct pn_session *session);
+
+/* 1 and the lane row the phone shows now (a copy of its set), or 0: none, hidden, or not known yet. */
+int pn_lanes(const struct pn_session *session, struct pn_lane_set *lanes);
 
 /* 1 and the track to show now, or 0: nothing plays or the title is not known. Never guessed. */
 int pn_track(const struct pn_session *session, struct pn_track *track);

@@ -6,9 +6,13 @@
 
 #define ROUTE_GUIDANCE_UPDATE 0x5201
 #define MANEUVER_UPDATE       0x5202
+#define LANE_GUIDANCE         0x5204
 #define NOW_PLAYING_UPDATE    0x5001
 
 /* RouteGuidanceUpdate parameters */
+#define ROUTE_STATE               1
+#define LANE_GUIDANCE_INDEX       16
+#define LANE_GUIDANCE_SHOWING     18
 #define DISTANCE_TO_MANEUVER_TEXT 11
 #define DISTANCE_TO_MANEUVER_UNIT 12
 #define MANEUVER_LIST             13
@@ -17,6 +21,14 @@
 #define MANEUVER_TYPE  3
 #define ROAD_AFTER     4
 #define EXIT_ANGLE     11
+/* LaneGuidanceInformation parameters; a LaneInformation is a parameter list of its own */
+#define LANE_SET_INDEX   1
+#define LANE_INFORMATION 2
+#define LANE_POSITION    0
+#define LANE_STATUS      1
+#define LANE_ANGLES      2
+#define LANE_HIGHLIGHT   3
+#define NO_HIGHLIGHT     1000
 
 /* NowPlayingUpdate: two groups, each a parameter list of its own */
 #define MEDIA_ITEM 0
@@ -100,6 +112,12 @@ static void forget_route(struct pn_session *session)
     session->distance[0] = 0;
     memset(session->maneuvers, 0, sizeof session->maneuvers);
     session->next_slot = 0;
+    session->route_seen = 0;
+    session->route_state = -1;
+    session->has_lane_index = 0;
+    session->lane_showing = 1;
+    memset(session->lane_sets, 0, sizeof session->lane_sets);
+    session->next_lane_set = 0;
 }
 
 static void forget_playing(struct pn_session *session)
@@ -116,6 +134,8 @@ void pn_session_init(struct pn_session *session)
     memset(session, 0, sizeof *session);
     session->unit = -1;
     session->status = -1;
+    session->route_state = -1;
+    session->lane_showing = 1;
 }
 
 static struct pn_maneuver *maneuver_slot(struct pn_session *session, unsigned index)
@@ -152,10 +172,21 @@ static int parameters_fit(const unsigned char *body, int length)
 static void apply_route_update(struct pn_session *session, const unsigned char *body, int length)
 {
     int at;
+    session->route_seen = 1;
     for (at = 0; at < length; at += (int)u16(body + at)) {
         const unsigned char *data = body + at + 4;
         int size = (int)u16(body + at) - 4;
         switch (u16(body + at + 2)) {
+        case ROUTE_STATE:
+            session->route_state = (int)number(data, size);
+            break;
+        case LANE_GUIDANCE_INDEX:
+            session->has_lane_index = 1;
+            session->lane_index = (unsigned)number(data, size);
+            break;
+        case LANE_GUIDANCE_SHOWING:
+            session->lane_showing = number(data, size) != 0;
+            break;
         case DISTANCE_TO_MANEUVER_TEXT:
             text(session->distance, sizeof session->distance, data, size);
             break;
@@ -197,6 +228,83 @@ static void apply_maneuver_update(struct pn_session *session, const unsigned cha
             break;
         }
     }
+}
+
+static const unsigned char *find_parameter(const unsigned char *body, int length, unsigned wanted, int *size);
+
+static struct pn_lane_set *lane_set_slot(struct pn_session *session, unsigned index)
+{
+    struct pn_lane_set *slot;
+    int i;
+    for (i = 0; i < PN_LANE_SETS; i++)
+        if (session->lane_sets[i].used && session->lane_sets[i].index == index)
+            return &session->lane_sets[i];
+    slot = &session->lane_sets[session->next_lane_set];
+    if (slot->used && session->has_lane_index && slot->index == session->lane_index) {
+        session->next_lane_set = (session->next_lane_set + 1) % PN_LANE_SETS;   /* never the one shown now */
+        slot = &session->lane_sets[session->next_lane_set];
+    }
+    session->next_lane_set = (session->next_lane_set + 1) % PN_LANE_SETS;
+    slot->used = 1;
+    slot->index = index;
+    return slot;
+}
+
+/* One LaneInformation into set->lanes; a position after the lane's first fields starts the next lane. */
+static void add_lane_information(struct pn_lane_set *set, const unsigned char *body, int length)
+{
+    struct pn_lane *lane = 0;
+    int at, i;
+    for (at = 0; at < length; at += (int)u16(body + at)) {
+        const unsigned char *data = body + at + 4;
+        int size = (int)u16(body + at) - 4, id = (int)u16(body + at + 2);
+        if (!lane || (id == LANE_POSITION && (lane->status >= 0 || lane->angle_count))) {
+            if (set->count >= PN_LANES)
+                return;
+            lane = &set->lanes[set->count++];
+            memset(lane, 0, sizeof *lane);
+            lane->position = set->count - 1;
+            lane->status = -1;
+        }
+        if (id == LANE_POSITION)
+            lane->position = (int)number(data, size);
+        else if (id == LANE_STATUS)
+            lane->status = (int)number(data, size);
+        else if (id == LANE_ANGLES)
+            for (i = 0; i + 2 <= size && lane->angle_count < PN_LANE_ANGLES; i += 2)
+                lane->angles[lane->angle_count++] = angle(data + i, 2);
+        else if (id == LANE_HIGHLIGHT && size >= 2 && angle(data, 2) != NO_HIGHLIGHT) {
+            lane->has_highlight = 1;
+            lane->highlight = angle(data, 2);
+        }
+    }
+}
+
+/* The whole set: its lanes replace what was kept under the index. A lane without a status counts as not good. */
+static void apply_lane_guidance(struct pn_session *session, const unsigned char *body, int length)
+{
+    struct pn_lane_set set, *slot;
+    int at, i, j, size = 0;
+    const unsigned char *data = find_parameter(body, length, LANE_SET_INDEX, &size);
+    if (!data)
+        return;
+    memset(&set, 0, sizeof set);
+    for (at = 0; at < length; at += (int)u16(body + at))
+        if (u16(body + at + 2) == LANE_INFORMATION && parameters_fit(body + at + 4, (int)u16(body + at) - 4))
+            add_lane_information(&set, body + at + 4, (int)u16(body + at) - 4);
+    for (i = 0; i < set.count; i++) {
+        if (set.lanes[i].status < 0)
+            set.lanes[i].status = PN_LANE_NOT_GOOD;
+        for (j = i; j > 0 && set.lanes[j - 1].position > set.lanes[j].position; j--) {
+            struct pn_lane swap = set.lanes[j];
+            set.lanes[j] = set.lanes[j - 1];
+            set.lanes[j - 1] = swap;
+        }
+    }
+    slot = lane_set_slot(session, (unsigned)number(data, size));
+    set.used = 1;
+    set.index = slot->index;
+    *slot = set;
 }
 
 /* The parameter `wanted` of a list that fits: its data and *size, or 0. The last one wins, as in a Python dict. */
@@ -282,6 +390,7 @@ static void take_packet(struct pn_session *session, unsigned control, const unsi
     unsigned message;
     session->packets++;
     if (control & SYN) {
+        session->syncs++;
         forget_route(session);
         forget_playing(session);
         return;
@@ -295,6 +404,8 @@ static void take_packet(struct pn_session *session, unsigned control, const unsi
         apply_route_update(session, payload + 6, length - 6);
     else if (message == MANEUVER_UPDATE)
         apply_maneuver_update(session, payload + 6, length - 6);
+    else if (message == LANE_GUIDANCE)
+        apply_lane_guidance(session, payload + 6, length - 6);
     else if (message == NOW_PLAYING_UPDATE) {
         session->playing_messages += (unsigned long)apply_now_playing(session, payload + 6, length - 6);
         return;
@@ -372,6 +483,40 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
         snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
         return 1;
     }
+    return 0;
+}
+
+int pn_why(const struct pn_session *session)
+{
+    struct pn_hint hint;
+    int i;
+    if (session->route_state == PN_ARRIVED)
+        return PN_WHY_ARRIVED;
+    if (pn_hint(session, &hint))
+        return PN_WHY_HINT;
+    if (!session->route_seen)
+        return PN_WHY_NOTHING;
+    if (session->have_list && session->unit >= 0 && session->unit < UNIT_COUNT && session->distance[0]) {
+        for (i = 0; i < PN_MANEUVERS; i++)
+            if (session->maneuvers[i].used && session->maneuvers[i].index == session->current)
+                break;
+        if (i == PN_MANEUVERS || !session->maneuvers[i].has_type)
+            return PN_WHY_WAITING;
+    }
+    return PN_WHY_GAP;
+}
+
+int pn_lanes(const struct pn_session *session, struct pn_lane_set *lanes)
+{
+    int i;
+    if (!session->has_lane_index || !session->lane_showing)
+        return 0;
+    for (i = 0; i < PN_LANE_SETS; i++)
+        if (session->lane_sets[i].used && session->lane_sets[i].index == session->lane_index
+                && session->lane_sets[i].count > 0) {
+            *lanes = session->lane_sets[i];
+            return 1;
+        }
     return 0;
 }
 
