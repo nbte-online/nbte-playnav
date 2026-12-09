@@ -5,15 +5,23 @@
   * src/pn_arrows.h is what nbte.nav generates now
   * the screen text fits the screen
   * the daemon end to end: stream file -> the hudsend arguments (a sink file instead of the displays) -> screen.txt
+  * beyond the twin: route state, why there is no hint, lanes (0x5204) and the lane strip; the daemon keeps a
+    hint through a gap (grace_s) or a not yet described maneuver (wait_s), hides at arrival, at the end of the iAP2
+    process and while the BMW navigation guides (the yield file)
+  * the iAP2 hook (src/pn_hook.c) between a driver (tests/hook_host.c) and a phone (this test, on a socket pair):
+    what goes to the phone, what the driver gets, what lands in the stream file
 
 Run: python3 tools/test.py PlayNav
 """
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -40,6 +48,9 @@ def setUpModule():
         BIN[name] = os.path.join(BIN["dir"], name)
         subprocess.run(["cc", *CFLAGS, *[os.path.join(APP, source) for source in sources], "-o", BIN[name]],
                        check=True)
+    BIN["hook"] = os.path.join(BIN["dir"], "hook")
+    subprocess.run(["cc", *CFLAGS, "-DPN_HOOK_TEST", os.path.join(APP, "tests", "hook_host.c"),
+                    os.path.join(APP, "src", "pn_hook.c"), "-o", BIN["hook"]], check=True)
 
 
 def tearDownModule():
@@ -102,7 +113,109 @@ class Decoder(unittest.TestCase):
             self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected, (type_, angle))
 
 
+def route_update(index=None, state=1, distance="300", unit=2, lane_index=None, lanes_showing=None):
+    """RouteGuidanceUpdate; index None = an empty maneuver list."""
+    parameters = [(iap2.ROUTE_STATE, bytes([state])),
+                  (iap2.MANEUVER_LIST, b"" if index is None else index.to_bytes(2, "big")),
+                  (iap2.DISTANCE_TO_MANEUVER_TEXT, distance.encode() + b"\0"),
+                  (iap2.DISTANCE_TO_MANEUVER_UNIT, bytes([unit]))]
+    if lane_index is not None:
+        parameters.append((16, lane_index.to_bytes(2, "big")))
+    if lanes_showing is not None:
+        parameters.append((18, bytes([lanes_showing])))
+    return iap2.control_message(iap2.ROUTE_GUIDANCE_UPDATE, parameters)
+
+
+def maneuver_update(index, type_):
+    return iap2.control_message(iap2.MANEUVER_UPDATE, [(iap2.MANEUVER_INDEX, index.to_bytes(2, "big")),
+                                                       (iap2.MANEUVER_TYPE, bytes([type_]))])
+
+
+def s16(value):
+    return (value & 0xFFFF).to_bytes(2, "big")
+
+
+def lane_information(position, status, angles=(), highlight=None):
+    body = iap2.parameter(0, position.to_bytes(2, "big")) + iap2.parameter(1, bytes([status]))
+    if angles:
+        body += iap2.parameter(2, b"".join(s16(a) for a in angles))
+    body += iap2.parameter(3, s16(1000 if highlight is None else highlight))
+    return 2, body
+
+
+def lane_guidance(index, *lanes):
+    return iap2.control_message(iap2.LANE_GUIDANCE, [(1, index.to_bytes(2, "big")), *lanes])
+
+
+class Route(unittest.TestCase):
+    def route(self, *messages):
+        return core("route", 1 << 20, stdin=packets(*messages)).strip()
+
+    def test_why_there_is_no_hint(self):
+        self.assertEqual(self.route(route_update(None, 1)), "gap 1 -")
+        self.assertEqual(self.route(route_update(3, 5)), "waiting 5 -")
+        self.assertEqual(self.route(maneuver_update(3, 2), route_update(3, 1)), "hint 1 -")
+        self.assertEqual(self.route(maneuver_update(3, 2), route_update(3, 2)), "arrived 2 -")
+        self.assertEqual(self.route(iap2.now_playing_message("x")), "nothing -1 -")
+        stream = packets(maneuver_update(3, 2), route_update(3, 1)) + iap2.link_packet(b"", 0, control=iap2.SYN)
+        self.assertEqual(core("route", len(stream), stdin=stream).strip(), "nothing -1 -")
+
+    def test_lanes_sorted_by_position_and_the_row_shown_now(self):
+        lanes = lane_guidance(7, lane_information(2, 0, (90,)), lane_information(0, 2, (0, 45), 0),
+                              lane_information(1, 1, (-30,)))
+        other = lane_guidance(8, lane_information(0, 1))
+        self.assertEqual(self.route(lanes, other, route_update(None, lane_index=7)),
+                         "gap 1 2/0/0,45;1/x/-30;0/x/90")
+        self.assertEqual(self.route(lanes, other, route_update(None, lane_index=8)), "gap 1 1/x/")
+        self.assertEqual(self.route(lanes, route_update(None, lane_index=7, lanes_showing=0)), "gap 1 -")
+        self.assertEqual(self.route(lanes, route_update(None, lane_index=9)), "gap 1 -")
+
+    def test_a_lane_set_sent_again_replaces_the_old(self):
+        first = lane_guidance(1, lane_information(0, 1), lane_information(1, 1))
+        again = lane_guidance(1, lane_information(0, 2, (10,)))
+        self.assertEqual(self.route(first, again, route_update(None, lane_index=1)), "gap 1 2/x/10")
+
+    def test_many_lane_sets_keep_the_one_shown(self):
+        sets = [lane_guidance(i, lane_information(0, 1 + i % 2)) for i in range(20)]
+        self.assertEqual(self.route(sets[0], route_update(None, lane_index=0), *sets[1:]), "gap 1 1/x/")
+
+
+def lane_words(target, lanes):
+    """The lane strip arguments built here from the description in pn_nav.h: one small arrow per lane."""
+    if target in ("hud", "6wa"):
+        return ""
+    if not lanes:
+        return "0:204:002400"
+    words = ["0:220:0024", "0:219:002401"]
+    for k, (status, direction) in enumerate(lanes):
+        tilt = 1 if direction >= 20 else -1 if direction <= -20 else 0
+        points = b""
+        for x, y in ((6, 0), (12, 8), (8, 8), (8, 22), (4, 22), (4, 8), (0, 8)):
+            shift = int(tilt * (22 - y) / 4) if y < 22 else 0
+            points += s16(4 + k * 18 + x + shift) + s16(y)
+        words.append("0:21b:0024%02x" % (3 if status == 0 else 4))
+        words.append("0:21d:0024%04x%02x07%s" % (k, 2 if status == 1 else 3, points.hex()))
+    return " ".join(words + ["0:20e:00230024", "0:204:002401", "0:204:002300"])
+
+
+class Lanes(unittest.TestCase):
+    def test_lane_strip_messages(self):
+        cases = [[(2, 30), (1, 0), (0, -45)], [(1, -19)], [(2, 165)] * 8, []]
+        for target in nav.TARGETS:
+            for lanes in cases:
+                words = ["%d/%d" % lane for lane in lanes] or ["none"]
+                self.assertEqual(core("lanes", target, *words).strip(), lane_words(target, lanes), (target, lanes))
+
+
 class Messages(unittest.TestCase):
+    def test_distance_beyond_ascii_equals_nbte_nav(self):
+        for target in nav.TARGETS:
+            for distance, unit in (("1\u00bd", "mi"), ("\u20ac5", "\u0161"), ("\u0661\u0665\u0660", "\u043c"),
+                                   ("\U0001F697 9", "m"), ("\u00e9" * 7, "km")):
+                self.assertEqual(core("show", target, 2, distance, unit).strip(),
+                                 arguments_of(nav.show_messages("right", distance, unit, target)),
+                                 (target, distance, unit))
+
     def test_show_equals_nbte_nav(self):
         for target in nav.TARGETS:
             for arrow in nav.ARROWS:
@@ -190,6 +303,8 @@ class Screen(unittest.TestCase):
     def test_every_state_fits_the_screen(self):
         states = [(0, "both", -1, 0, 0, 0, "", 0, "", -1, 0),
                   (1, "cluster", 3, 0, 0, 0, "", 1, "", -1, 0),
+                  (0, "searching", -1, 0, 0, 0, "Displays: hudsend did not run", 0, "", -1, 0),
+                  (0, "6WB+HUD", -1, 0, 0, 0, "Displays found: 6WB+HUD?", 0, "", -1, 0),
                   (1, "both", 0, 99999, 99999, 99999, "Display answered (distance)", 1, "x" * 90, 998, 999,
                    3, "12.5", "km", "Rue du Faubourg Saint-Honore, Paris", 1),
                   (1, "both", 0, 1, 1, 0, "", 1, "\u0429\u0435\u0434\u0440\u0438\u043a " * 9, -1, 0),
@@ -354,6 +469,227 @@ class Daemon(unittest.TestCase):
         os.unlink(os.path.join(self.state, "media"))
         self.wait(lambda: self.sent()[1:] == ["-H ca@102 " + list_line(None)], "the switch did not clear the list")
 
+    def fake_hudsend(self, cluster_6wb, cluster_6wa=3, hud=3):
+        """A hudsend in the plugin dir that answers the target=auto probes with these exit codes (0 answered,
+        1 refused, 3 no answer) and logs its arguments; the hints themselves still go to the sink."""
+        self.probes = os.path.join(self.dir, "probes")
+        path = os.path.join(self.dir, "hudsend")
+        with open(path, "w") as out:
+            out.write("#!/bin/sh\necho \"$*\" >> '%s'\ncase \"$*\" in\n"
+                      "  *0:C04:6:001F01*) echo 'inst 0 fkt c04: ResultAck 00 1f 01 00 dd 00 9e'; exit %d ;;\n"
+                      "  *0:C04:6:0005*) exit %d ;;\n  *2:C04:6:001F01*) exit %d ;;\nesac\nexit 0\n"
+                      % (self.probes, cluster_6wb, cluster_6wa, hud))
+        os.chmod(path, 0o755)
+
+    def probed(self):
+        if not os.path.exists(getattr(self, "probes", "")):
+            return []
+        with open(self.probes) as source:
+            return [line.split()[-1] for line in source.read().splitlines()]
+
+    def displays(self):
+        try:
+            with open(os.path.join(self.state, "displays")) as source:
+                return source.read()
+        except FileNotFoundError:
+            return None
+
+    def auto_route(self, target, label):
+        self.feed(iap2.demo_stream(list(nav.DEMO_ROUTE)[:1]))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        first = list(nav.DEMO_ROUTE)[0]
+        self.assertEqual(self.sent()[0], arguments_of(nav.show_messages(first[0], first[1], first[2], target)))
+        self.wait(lambda: "(%s)" % label in self.screen(), "the screen does not name the displays")
+        self.assertEqual(self.displays(), target)
+
+    def test_auto_finds_a_6wb_cluster_without_a_hud(self):
+        self.fake_hudsend(cluster_6wb=0, hud=3)
+        self.start(target="auto")
+        self.auto_route("cluster", "6WB")
+        self.assertEqual(self.probed(), ["0:C04:6:001F01", "2:C04:6:001F01"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "hud")), "HUD claimed without a HUD")
+
+    def test_auto_finds_the_cluster_and_the_hud(self):
+        self.fake_hudsend(cluster_6wb=0, hud=0)
+        self.start()                                                        # auto is the default
+        self.auto_route("both", "6WB+HUD")
+
+    def test_auto_finds_a_6wa_cluster(self):
+        self.fake_hudsend(cluster_6wb=1, cluster_6wa=0)
+        self.start(target="auto")
+        self.auto_route("6wa", "6WA")
+        self.assertEqual(self.probed(), ["0:C04:6:001F01", "0:C04:6:0005"])     # a 6WA car: no HUD asked
+
+    def test_auto_a_refusing_cluster_counts_as_6wb_and_is_asked_again(self):
+        self.fake_hudsend(cluster_6wb=1, cluster_6wa=1, hud=3)              # there, but no handles yet
+        self.start(target="auto", detect_s=1)
+        self.auto_route("cluster", "6WB")
+        self.wait(lambda: len(self.probed()) >= 6, "not asked again")
+
+    def test_auto_without_displays_sends_nothing_and_looks_again(self):
+        self.fake_hudsend(cluster_6wb=3, hud=3)
+        self.start(target="auto", detect_s=1)
+        self.feed(iap2.demo_stream(list(nav.DEMO_ROUTE)[:1]))
+        self.wait(lambda: "(none)" in self.screen(), "the screen does not say no display")
+        self.assertEqual(self.sent(), [])
+        self.assertIsNone(self.displays())
+        self.fake_hudsend(cluster_6wb=0, hud=0)                             # the displays woke up
+        self.wait(lambda: len(self.sent()) == 1, "no arrow once the displays answered")
+        self.assertEqual(self.displays(), "both")
+
+    def test_auto_uses_the_displays_found_last_time(self):
+        self.fake_hudsend(cluster_6wb=3, hud=3)
+        with open(os.path.join(self.state, "displays"), "w") as out:
+            out.write("hud")
+        self.start(target="auto")
+        self.auto_route("hud", "HUD")
+        self.assertEqual(self.probed(), [])
+
+    def test_a_named_target_is_not_probed(self):
+        self.fake_hudsend(cluster_6wb=3, hud=3)
+        self.start(target="cluster")
+        self.feed(iap2.demo_stream(list(nav.DEMO_ROUTE)[:1]))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.assertEqual(self.probed(), [])
+
+    def link(self, *messages):
+        """Appends the messages as link packets, numbered on from the last call."""
+        self.sequence = getattr(self, "sequence", 0)
+        for message in messages:
+            self.feed(iap2.link_packet(message, self.sequence))
+            self.sequence += 1
+
+    def right_150(self, target="cluster"):
+        return arguments_of(nav.show_messages("right", "150", "m", target))
+
+    def test_gap_keeps_the_hint_for_grace_s_then_hides(self):
+        self.start(target="cluster", grace_s=2)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: self.sent() == [self.right_150()], "no arrow")
+        self.link(route_update(None, state=5))                              # rerouting: no maneuver list
+        self.wait(lambda: "Phone: rerouting" in self.screen(), "the screen does not say rerouting")
+        time.sleep(1)
+        self.assertEqual(len(self.sent()), 1, "hidden inside the grace time")
+        self.wait(lambda: self.sent()[1:] == [arguments_of(nav.hide_messages("cluster"))], "no hide after grace_s")
+
+    def test_a_route_back_inside_the_grace_time_is_not_hidden(self):
+        self.start(target="cluster", grace_s=3)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.link(route_update(None, state=0))
+        time.sleep(0.6)
+        self.link(maneuver_update(4, 1), route_update(4, distance="900"))
+        self.wait(lambda: len(self.sent()) == 2, "no new arrow")
+        self.assertEqual(self.sent()[1], arguments_of(nav.show_messages("left", "900", "m", "cluster")))
+        time.sleep(3.2)
+        self.assertEqual(len(self.sent()), 2, "hidden although the route came back")
+
+    def test_arrival_hides_at_once(self):
+        self.start(target="cluster", grace_s=60)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.link(route_update(1, state=2, distance="150"))
+        self.wait(lambda: self.sent()[1:] == [arguments_of(nav.hide_messages("cluster"))], "no hide at arrival")
+
+    def test_a_maneuver_named_before_its_description_keeps_the_old_arrow(self):
+        self.start(target="cluster", wait_s=30)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.link(route_update(2, distance="800"))                         # maneuver 2 is not described yet
+        self.wait(lambda: "next maneuver" in self.screen(), "the screen does not say it waits")
+        time.sleep(0.5)
+        self.assertEqual(len(self.sent()), 1, "the old arrow got the new distance or went away")
+        self.link(maneuver_update(2, 1))
+        self.wait(lambda: len(self.sent()) == 2, "no arrow once the maneuver was described")
+        self.assertEqual(self.sent()[1], arguments_of(nav.show_messages("left", "800", "m", "cluster")))
+
+    def test_waiting_too_long_hides(self):
+        self.start(target="cluster", wait_s=1, grace_s=60)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.link(route_update(2, distance="800"))
+        self.wait(lambda: len(self.sent()) == 2, "no hide after wait_s")
+        self.assertEqual(self.sent()[1], arguments_of(nav.hide_messages("cluster")))
+
+    def test_the_end_of_the_iap2_process_hides_at_once(self):
+        proc = os.path.join(self.dir, "proc")
+        os.makedirs(os.path.join(proc, "4242"))
+        os.makedirs(os.path.join(proc, "self"))
+        with open(os.path.join(proc, "4242", "exefile"), "w") as out:
+            out.write("/opt/conn/bin/carplay/mm-ipod\n")
+        self.start(target="cluster", session_process="mm-ipod", proc=proc, grace_s=60)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        time.sleep(2.5)                                                     # seen running at least once
+        shutil.rmtree(os.path.join(proc, "4242"))
+        self.wait(lambda: self.sent()[1:] == [arguments_of(nav.hide_messages("cluster"))],
+                  "no hide when the iAP2 process ended", timeout=5)
+        self.wait(lambda: "Next: -" in self.screen(), "the route was not forgotten")
+
+    def test_media_updates_do_not_keep_a_dead_route_alive(self):
+        self.start(target="cluster", stale_s=2, grace_s=60)
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        for n in range(8):                                                  # only the track moves on
+            self.link(iap2.now_playing_message("Song %d" % n, "A", 0, 3))
+            time.sleep(0.4)
+            if len(self.sent()) > 1:
+                break
+        self.assertEqual(self.sent()[1:], [arguments_of(nav.hide_messages("cluster"))],
+                         "the hint stayed while only media came in")
+
+    def test_an_old_stream_is_skipped_when_the_iap2_process_is_not_running(self):
+        proc = os.path.join(self.dir, "proc")
+        os.makedirs(os.path.join(proc, "self"))
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))   # left by an earlier session
+        self.start(target="cluster", session_process="mm-ipod", proc=proc)
+        self.wait(lambda: "Phone:" in self.screen(), "no screen")
+        time.sleep(0.6)
+        self.assertEqual(self.sent(), [], "an old route was shown")
+        self.link(maneuver_update(4, 1), route_update(4, distance="900"))   # the new session writes on
+        self.wait(lambda: self.sent() == [arguments_of(nav.show_messages("left", "900", "m", "cluster"))],
+                  "nothing shown from the new bytes")
+
+    def test_an_old_stream_is_read_while_the_iap2_process_runs(self):
+        proc = os.path.join(self.dir, "proc")
+        os.makedirs(os.path.join(proc, "4242"))
+        with open(os.path.join(proc, "4242", "exefile"), "w") as out:
+            out.write("/opt/conn/bin/carplay/mm-ipod\n")
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))   # the daemon restarted mid-route
+        self.start(target="cluster", session_process="mm-ipod", proc=proc)
+        self.wait(lambda: self.sent() == [self.right_150()], "the current route was not picked up")
+
+    def test_bmw_navigation_takes_the_cluster(self):
+        self.start(target="cluster")
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        open(os.path.join(self.state, "yield"), "w").close()
+        self.wait(lambda: self.sent()[1:] == [arguments_of(nav.hide_messages("cluster"))], "no hide for BMW nav")
+        self.wait(lambda: "BMW nav" in self.screen(), "the screen does not say why")
+        os.unlink(os.path.join(self.state, "yield"))
+        self.wait(lambda: self.sent()[2:] == [self.right_150()], "no arrow after BMW nav")
+
+    def test_lane_row_follows_the_arrow_when_switched_on(self):
+        self.start(target="both", lanes="on")
+        self.link(maneuver_update(1, 2), lane_guidance(1, lane_information(0, 0), lane_information(1, 2, (90,))),
+                  route_update(1, distance="150", lane_index=1))
+        self.wait(lambda: len(self.sent()) == 2, "no lane row")
+        self.assertEqual(self.sent(), [self.right_150("both"), lane_words("both", [(0, 0), (2, 90)])])
+        self.wait(lambda: ".* Onto:" in self.screen() or "Lanes: .*" in self.screen(), "no lanes on the screen")
+        self.link(route_update(1, distance="150", lane_index=1, lanes_showing=0))
+        self.wait(lambda: self.sent()[2:] == [lane_words("both", [])], "the row did not go")
+        self.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertEqual(self.sent()[3:], [arguments_of(nav.hide_messages("both"))])
+
+    def test_lane_row_is_off_by_default(self):
+        self.start(target="cluster")
+        self.link(maneuver_update(1, 2), lane_guidance(1, lane_information(0, 1)),
+                  route_update(1, distance="150", lane_index=1))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        time.sleep(0.6)
+        self.assertEqual(self.sent(), [self.right_150()])
+
     def test_status_and_stop(self):
         self.start()
         self.wait(lambda: self.screen(), "no screen")
@@ -364,6 +700,398 @@ class Daemon(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(subprocess.run([BIN["daemon"], "status", "--state", self.state],
                                         stdout=subprocess.PIPE).returncode, 1)
+
+
+    @unittest.skipUnless(os.path.exists("/bin/ksh"), "the wrapper is a ksh script, as on the head unit")
+    def test_hook_wrapper_runs_the_binary_with_the_library_first(self):
+        """hook-on on a host: the copy and the wrapper (the path manager link exists only on QNX)."""
+        library = os.path.join(self.dir, "libpnhook.so")
+        binary = os.path.join(self.dir, "mm-ipod")
+        with open(library, "w"):
+            pass
+        with open(os.path.join(self.dir, "playnav.conf"), "w") as conf:
+            conf.write("hook_binary=%s\n" % binary)
+
+        def run(command):
+            return subprocess.run([BIN["daemon"], command, "--state", self.state, "--dir", self.dir],
+                                  stdout=subprocess.PIPE)
+
+        self.assertEqual(run("hook-status").returncode, 1)
+        self.assertEqual(run("hook-on").returncode, 1)                      # nothing to wrap yet
+        shutil.copy(BIN["core"], binary)
+        on = run("hook-on")
+        self.assertEqual(on.returncode, 0, on.stdout)
+        self.assertEqual(run("hook-status").returncode, 0)
+        wrapper = os.path.join(self.state, "hook", "mm-ipod.sh")
+        environment = dict(os.environ, LD_PRELOAD="/other.so")
+        environment.pop("DYLD_INSERT_LIBRARIES", None)
+        shown = subprocess.run([wrapper, "show", "cluster", "1", "300", "m"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env=environment)
+        self.assertEqual(shown.stdout.decode(), core("show", "cluster", 1, "300", "m"))     # the copy ran, with arguments
+        with open(wrapper) as source:
+            script = source.read()
+        self.assertIn("L=%s\n" % library, script)
+        self.assertIn("export LD_PRELOAD=$L${LD_PRELOAD:+:$LD_PRELOAD}", script)
+        self.assertIn("PNHOOK_STREAM=%s/stream" % self.state, script)
+        os.unlink(library)                                                  # no library: nothing to switch on
+        os.unlink(wrapper)
+        self.assertEqual(run("hook-on").returncode, 1)
+        self.assertFalse(os.path.exists(wrapper))
+
+    def test_screen_says_when_the_hook_is_off(self):
+        binary = os.path.join(self.dir, "mm-ipod")
+        shutil.copy(BIN["core"], binary)
+        with open(os.path.join(self.dir, "libpnhook.so"), "w"):
+            pass
+        self.start(hook_binary=binary)
+        self.wait(lambda: "Phone: no data, hook off" in self.screen(), "no hook line")
+        subprocess.run([BIN["daemon"], "hook-on", "--state", self.state, "--dir", self.dir], check=True,
+                       stdout=subprocess.PIPE)
+        self.wait(lambda: "Phone: no data yet" in self.screen(), "the screen did not see the hook")
+
+    def test_hook_off_removes_the_wrapper(self):
+        binary = os.path.join(self.dir, "mm-ipod")
+        shutil.copy(BIN["core"], binary)
+        with open(os.path.join(self.dir, "libpnhook.so"), "w"):
+            pass
+        with open(os.path.join(self.dir, "playnav.conf"), "w") as conf:
+            conf.write("hook=on\nhook_binary=%s\nsink=%s\n" % (binary, self.sink))
+        self.process = subprocess.Popen([BIN["daemon"], "serve", "--state", self.state, "--dir", self.dir])
+        wrapper = os.path.join(self.state, "hook", "mm-ipod.sh")
+        self.wait(lambda: os.path.exists(wrapper), "hook=on wrote no wrapper")     # the daemon switches it on at start
+        off = subprocess.run([BIN["daemon"], "hook-off", "--state", self.state, "--dir", self.dir],
+                             stdout=subprocess.PIPE)
+        self.assertEqual(off.returncode, 0)
+        self.assertFalse(os.path.exists(wrapper))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "hook", "mm-ipod")))
+
+
+DETECT = bytes.fromhex("ff550200ee10")
+CONTROL_SESSION, OTHER_SESSION = 10, 11
+SYN_PAYLOAD = struct.pack(">BBHHHBB", 1, 5, 4096, 1000, 100, 3, 3) + bytes([CONTROL_SESSION, 0, 1, OTHER_SESSION, 2, 1])
+GUIDANCE = (iap2.ROUTE_GUIDANCE_UPDATE, iap2.MANEUVER_UPDATE, iap2.LANE_GUIDANCE)
+COMPONENT = [(0, b"PN"), (1, b"PlayNav\0"), (2, b"\x01\x00"), (3, b"\x01\x00"), (4, b"\x01\x00"), (5, b"\x01\x00"),
+             (6, b"\x00\x06"), (7, b"\x01\x00"), (8, b"\x00\x06")]
+
+
+def identification(sent=b"\xae\x00\x68\x00", received=b"\xae\x01\x68\x01", extra=()):
+    return iap2.control_message(iap2.IDENTIFICATION, [(0, b"Head Unit\0"), (6, sent), (7, received), (10, b"\x00"),
+                                                      *extra])
+
+
+def substitute(packet):
+    """What the driver gets instead of a route guidance packet: an empty PowerUpdate under the same header."""
+    return iap2.link_packet(iap2.control_message(0xAE01), packet[5], packet[6], packet[4], packet[7])
+
+
+def on_control_session(packet):
+    packet = packet[:7] + bytes([CONTROL_SESSION])
+    return packet + bytes([iap2.checksum(packet)])
+
+
+def packets_of(stream):
+    """The link packets of a stream, moved to the control session of these tests."""
+    packets, at = [], 0
+    while at < len(stream):
+        size = int.from_bytes(stream[at + 2:at + 4], "big")
+        packets.append(on_control_session(stream[at:at + 8]) + stream[at + 9:at + size])
+        at += size
+    return packets
+
+
+class Hook(unittest.TestCase):
+    """pn_hook.c with a driver on one side and a phone on the other."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="playnav-hook-")
+        self.stream_path = os.path.join(self.dir, "state", "stream")       # the hook makes the folder itself
+        self.phone, transport = socket.socketpair()
+        self.phone.settimeout(3)
+        environment = dict(os.environ, PNHOOK_STREAM=self.stream_path, PNHOOK_LOG=os.path.join(self.dir, "hook.log"),
+                           PNHOOK_RETRY_S="1")
+        self.driver = subprocess.Popen([BIN["hook"], str(transport.fileno())], pass_fds=[transport.fileno()],
+                                       env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        transport.close()
+        self.piece = 0                                                      # the driver's write() size; 0 = whole
+
+    def tearDown(self):
+        self.driver.stdin.close()
+        self.driver.stdout.close()
+        self.driver.kill()
+        self.driver.wait()
+        self.phone.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def command(self, line):
+        self.driver.stdin.write(line.encode() + b"\n")
+        self.driver.stdin.flush()
+        return self.driver.stdout.readline().decode().split(" ", 1)[1].strip()
+
+    def write(self, data):
+        size = self.piece or len(data)
+        for at in range(0, len(data), size):
+            piece = data[at:at + size]
+            self.assertEqual(self.command("w " + piece.hex()), str(len(piece)))
+
+    def read(self, size=4096):
+        return bytes.fromhex(self.command("r %d" % size))
+
+    def read_exactly(self, count, size=4096):
+        data = b""
+        while len(data) < count:
+            data += self.read(min(size, count - len(data)))
+        return data
+
+    def wire(self, count):
+        data = b""
+        while len(data) < count:
+            piece = self.phone.recv(count - len(data))
+            self.assertTrue(piece, "the transport closed")
+            data += piece
+        return data
+
+    def wire_packet(self):
+        header = self.wire(9)
+        self.assertEqual(sum(header) & 0xFF, 0, header.hex())
+        packet = header + self.wire(int.from_bytes(header[2:4], "big") - 9)
+        if len(packet) > 9:
+            self.assertEqual(sum(packet[9:]) & 0xFF, 0, packet.hex())
+        return packet
+
+    def wire_is_quiet(self):
+        self.phone.settimeout(0.2)
+        try:
+            return self.phone.recv(4096)
+        except socket.timeout:
+            return b""
+        finally:
+            self.phone.settimeout(3)
+
+    def to_driver(self, data, expected=None):
+        """The phone sends; the driver must read `expected` (the same bytes when not given)."""
+        self.phone.sendall(data)
+        expected = data if expected is None else expected
+        self.assertEqual(self.read_exactly(len(expected)).hex(), expected.hex())
+
+    def stream(self):
+        try:
+            with open(self.stream_path, "rb") as source:
+                return source.read()
+        except FileNotFoundError:
+            return b""
+
+    def synchronise(self):
+        """Detect sequence and link synchronisation; the driver's sequence is 0x20 afterwards, the phone's 0x70."""
+        self.write(DETECT)
+        self.assertEqual(self.wire(6), DETECT)
+        self.to_driver(DETECT)
+        syn = iap2.link_packet(SYN_PAYLOAD, 0x20, 0, 0x80, 0)
+        self.write(syn)
+        self.assertEqual(self.wire_packet(), syn)
+        self.to_driver(iap2.link_packet(SYN_PAYLOAD, 0x70, 0x20, 0xC0, 0))
+        acknowledge = iap2.link_packet(b"", 0x20, 0x70, 0x40, 0)
+        self.write(acknowledge)
+        self.assertEqual(self.wire_packet(), acknowledge)
+
+    def identify(self, message=None):
+        """The driver identifies (sequence 0x21); returns the parameters the phone got."""
+        self.write(iap2.link_packet(message or identification(), 0x21, 0x70, 0x40, CONTROL_SESSION))
+        packet = self.wire_packet()
+        self.assertEqual(packet[4:8], bytes([0x40, 0x21, 0x70, CONTROL_SESSION]))
+        number, parameters = iap2.parse_control(packet[9:-1])
+        self.assertEqual(number, iap2.IDENTIFICATION)
+        return parameters
+
+    def accept(self):
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.IDENTIFICATION_ACCEPTED), 0x71, 0x21, 0x40,
+                                        CONTROL_SESSION))
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.AUTHENTICATION_SUCCEEDED), 0x72, 0x21, 0x40,
+                                        CONTROL_SESSION))
+
+    def handshake(self):
+        self.synchronise()
+        self.identify()
+        self.accept()
+        self.write(iap2.link_packet(b"", 0x21, 0x72, 0x40, CONTROL_SESSION))
+        self.wire_packet()                                                  # StartRouteGuidanceUpdates
+        self.wire_packet()                                                  # the driver's acknowledgement
+
+    def test_identification_gains_route_guidance(self):
+        self.synchronise()
+        parameters = self.identify()
+        self.assertEqual(parameters[:4], [(0, b"Head Unit\0"), (6, b"\xae\x00\x68\x00\x52\x00\x52\x03"),
+                                          (7, b"\xae\x01\x68\x01\x52\x01\x52\x02\x52\x04"), (10, b"\x00")])
+        self.assertEqual([number for number, _ in parameters[4:]], [30])
+        self.assertEqual(iap2.parse_parameters(parameters[4][1]), COMPONENT)
+
+    def test_start_is_sent_once_after_acceptance_and_authentication(self):
+        self.synchronise()
+        self.identify()
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.IDENTIFICATION_ACCEPTED), 0x71, 0x21, 0x40,
+                                        CONTROL_SESSION))
+        acknowledge = iap2.link_packet(b"", 0x21, 0x71, 0x40, CONTROL_SESSION)
+        self.write(acknowledge)                                             # accepted, not authenticated: not yet
+        self.assertEqual(self.wire_packet(), acknowledge)
+        self.assertEqual(self.wire_is_quiet(), b"")
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.AUTHENTICATION_SUCCEEDED), 0x72, 0x21, 0x40,
+                                        CONTROL_SESSION))
+        self.write(iap2.link_packet(b"", 0x21, 0x72, 0x40, CONTROL_SESSION))
+        start = self.wire_packet()
+        self.assertEqual(start[4:8], bytes([0x40, 0x22, 0x72, CONTROL_SESSION]))    # the next sequence number
+        self.assertEqual(iap2.parse_control(start[9:-1]),
+                         (iap2.START_ROUTE_GUIDANCE, [(0, b"PN"), (1, b""), (2, b""), (3, b"")]))
+        # the driver's packets are one higher from here on, and the phone's acknowledgements one lower for the driver
+        self.assertEqual(self.wire_packet(), iap2.link_packet(b"", 0x22, 0x72, 0x40, CONTROL_SESSION))
+        self.to_driver(iap2.link_packet(b"", 0x72, 0x22, 0x40, CONTROL_SESSION),
+                       iap2.link_packet(b"", 0x72, 0x21, 0x40, CONTROL_SESSION))
+        power = iap2.control_message(0xAE00, [(0, b"\x01")])
+        self.write(iap2.link_packet(power, 0x22, 0x72, 0x40, CONTROL_SESSION))
+        self.assertEqual(self.wire_packet(), iap2.link_packet(power, 0x23, 0x72, 0x40, CONTROL_SESSION))
+        self.to_driver(iap2.link_packet(b"", 0x72, 0x23, 0x40, CONTROL_SESSION),
+                       iap2.link_packet(b"", 0x72, 0x22, 0x40, CONTROL_SESSION))
+        # a packet from before ours, sent again, keeps its number; an old acknowledgement stays as it is
+        self.identify()
+        self.to_driver(iap2.link_packet(b"", 0x72, 0x21, 0x40, CONTROL_SESSION))
+        self.assertEqual(self.wire_is_quiet(), b"")                         # and no second start
+        # many packets later (the 8-bit numbers wrapped) it is still one apart
+        for sequence in range(0x23, 0x23 + 300):
+            self.write(iap2.link_packet(power, sequence, 0x72, 0x40, CONTROL_SESSION))
+            self.assertEqual(self.wire_packet()[5], (sequence + 1) & 0xFF)
+            self.to_driver(iap2.link_packet(b"", 0x72, sequence + 1, 0x40, CONTROL_SESSION),
+                           iap2.link_packet(b"", 0x72, sequence, 0x40, CONTROL_SESSION))
+
+    def test_start_goes_again_until_the_phone_acknowledges_it(self):
+        self.synchronise()
+        self.identify()
+        self.accept()
+        self.write(iap2.link_packet(b"", 0x21, 0x72, 0x40, CONTROL_SESSION))
+        start = self.wire_packet()
+        self.assertEqual(start[4:8], bytes([0x40, 0x22, 0x72, CONTROL_SESSION]))
+        self.wire_packet()                                                  # the driver's acknowledgement
+        power = iap2.control_message(0xAE00, [(0, b"\x01")])
+        self.write(iap2.link_packet(power, 0x22, 0x72, 0x40, CONTROL_SESSION))     # too soon: no repeat
+        self.assertEqual(self.wire_packet(), iap2.link_packet(power, 0x23, 0x72, 0x40, CONTROL_SESSION))
+        for tries in (2, 3):                                                # lost: the same packet, twice more
+            time.sleep(2.1)
+            self.write(iap2.link_packet(power, 0x22 + tries - 1, 0x72, 0x40, CONTROL_SESSION))
+            self.assertEqual(self.wire_packet(), start)
+            self.wire_packet()
+        time.sleep(2.1)
+        self.write(iap2.link_packet(power, 0x25, 0x72, 0x40, CONTROL_SESSION))     # three times is all
+        self.assertEqual(self.wire_packet()[5], 0x26)
+        self.assertEqual(self.wire_is_quiet(), b"")
+
+    def test_an_acknowledged_start_does_not_go_again(self):
+        self.handshake()
+        self.to_driver(iap2.link_packet(b"", 0x72, 0x22, 0x40, CONTROL_SESSION),
+                       iap2.link_packet(b"", 0x72, 0x21, 0x40, CONTROL_SESSION))
+        time.sleep(2.1)
+        power = iap2.control_message(0xAE00, [(0, b"\x01")])
+        self.write(iap2.link_packet(power, 0x22, 0x72, 0x40, CONTROL_SESSION))
+        self.assertEqual(self.wire_packet(), iap2.link_packet(power, 0x23, 0x72, 0x40, CONTROL_SESSION))
+        self.assertEqual(self.wire_is_quiet(), b"")
+
+    def test_driver_writing_in_pieces_changes_nothing_on_the_wire(self):
+        for piece in (2, 5, 13):
+            with self.subTest(piece=piece):
+                self.tearDown()
+                self.setUp()
+                self.piece = piece
+                self.synchronise()
+                self.assertEqual(self.identify()[-1][0], 30)
+                self.accept()
+                power = iap2.control_message(0xAE00, [(0, b"\x01")])
+                self.write(iap2.link_packet(power, 0x22, 0x72, 0x40, CONTROL_SESSION))
+                self.assertEqual(self.wire_packet()[9 + 4:9 + 6], b"\x52\x00")     # our packet first, whole
+                self.assertEqual(self.wire_packet(), iap2.link_packet(power, 0x23, 0x72, 0x40, CONTROL_SESSION))
+                long = iap2.link_packet(os.urandom(6000), 0x23, 0x72, 0x40, OTHER_SESSION)     # longer than is kept
+                self.write(long)
+                self.assertEqual(self.wire_packet(), iap2.link_packet(long[9:-1], 0x24, 0x72, 0x40, OTHER_SESSION))
+
+    def test_rejected_identification_switches_the_hook_off(self):
+        self.synchronise()
+        self.identify()
+        self.to_driver(iap2.link_packet(iap2.control_message(0x1D03), 0x71, 0x21, 0x40, CONTROL_SESSION))
+        again = iap2.link_packet(identification(), 0x22, 0x71, 0x40, CONTROL_SESSION)
+        self.write(again)
+        self.assertEqual(self.wire_packet(), again)                         # as the driver wrote it
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.IDENTIFICATION_ACCEPTED), 0x72, 0x22, 0x40,
+                                        CONTROL_SESSION))
+        self.to_driver(iap2.link_packet(iap2.control_message(iap2.AUTHENTICATION_SUCCEEDED), 0x73, 0x22, 0x40,
+                                        CONTROL_SESSION))
+        acknowledge = iap2.link_packet(b"", 0x22, 0x73, 0x40, CONTROL_SESSION)
+        self.write(acknowledge)
+        self.assertEqual(self.wire_packet(), acknowledge)
+        self.assertEqual(self.wire_is_quiet(), b"")
+
+    def test_identification_it_does_not_understand_is_left_alone(self):
+        self.synchronise()
+        for sequence, message in enumerate([
+                iap2.control_message(iap2.IDENTIFICATION, [(0, b"Head Unit\0"), (6, b"\xae\x00")]),      # no list 7
+                identification(extra=[(30, b"")]),                          # a guidance display of the driver's own
+                identification(sent=b"\x52\x00\x52\x03")], 0x21):           # asks for guidance itself
+            packet = iap2.link_packet(message, sequence, 0x70, 0x40, CONTROL_SESSION)
+            self.write(packet)
+            self.assertEqual(self.wire_packet(), packet)
+
+    def test_driver_gets_everything_but_guidance_for_any_split(self):
+        """The phone's bytes in pieces of any size into driver buffers of any size."""
+        guidance = packets_of(iap2.demo_stream())[:12]
+        music = iap2.link_packet(iap2.now_playing_message("Autobahn", "Kraftwerk", 0, 4, iap2.PLAYING), 0x90, 0x21,
+                                 0x40, CONTROL_SESSION)
+        others = [iap2.link_packet(iap2.control_message(0xAE01, [(0, b"\x00\x64")]), 0x91, 0x21, 0x40, CONTROL_SESSION),
+                  iap2.link_packet(b"", 0x91, 0x21, 0x40, CONTROL_SESSION),
+                  iap2.link_packet(bytes(range(256)) * 20, 0x92, 0x21, 0x40, OTHER_SESSION),      # longer than is kept
+                  iap2.link_packet(iap2.control_message(iap2.ROUTE_GUIDANCE_UPDATE)[:-1] + b"\xff", 0x93)[:-1] + b"\x00",
+                  b"\xff\x5a\x00\x01noise\xff", music]
+        sent, expected, kept = b"", b"", b""
+        for index, packet in enumerate(guidance):
+            sent += packet + others[index % len(others)]
+            expected += substitute(packet) + others[index % len(others)]
+            kept += packet + (music if others[index % len(others)] is music else b"")
+        for chunk, size, pause in ((1, 7, 0), (5, 4096, 0), (64, 3, 0.001), (300, 16, 0.001), (4096, 9, 0),
+                                   (70000, 70000, 0)):
+            with self.subTest(chunk=chunk, size=size):
+                self.tearDown()
+                self.setUp()
+                self.synchronise()
+                kept_before = self.stream()
+
+                def phone():
+                    for at in range(0, len(sent), chunk):
+                        self.phone.sendall(sent[at:at + chunk])
+                        time.sleep(pause)
+                    self.phone.shutdown(socket.SHUT_WR)
+
+                sender = threading.Thread(target=phone)
+                sender.start()
+                got = b""
+                while True:
+                    piece = self.read(size)
+                    if not piece:
+                        break
+                    got += piece
+                sender.join()
+                self.assertEqual(got.hex(), expected.hex())
+                self.assertEqual(self.stream()[len(kept_before):].hex(), kept.hex())
+
+    def test_stream_file_gives_the_daemon_the_route(self):
+        self.handshake()
+        route = b"".join(packets_of(iap2.demo_stream(list(nav.DEMO_ROUTE)[:3])))
+        for packet in packets_of(route):
+            self.to_driver(packet, substitute(packet))
+        stream = self.stream()
+        self.assertEqual(stream, iap2.link_packet(SYN_PAYLOAD, 0x70, 0x20, 0xC0, 0) + route)
+        self.assertEqual(core("decode", len(stream), stdin=stream).splitlines(), python_hints(route, len(route)))
+        self.assertNotEqual(python_hints(route, len(route)), ["-"])
+        # the phone starts the link over: the daemon forgets the route
+        self.to_driver(iap2.link_packet(SYN_PAYLOAD, 0x10, 0x30, 0xC0, 0))
+        stream = self.stream()
+        self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "-")
+        with open(os.path.join(self.dir, "hook.log")) as log:
+            text = log.read()
+        self.assertIn("StartRouteGuidanceUpdates sent", text)
+        self.assertIn("the first route guidance packet", text)
 
 
 if __name__ == "__main__":

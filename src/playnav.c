@@ -1,6 +1,6 @@
 /* playnav.c - CarPlay turn-by-turn hints on the instrument cluster and head-up display: the head unit side.
  *
- * iPhone --iAP2 route guidance--> head unit's iAP2 process --(a hook; NOT BUILT, see below)-->
+ * iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (pn_hook.c, see below) -->
  * the file <state>/stream (phone-to-accessory bytes, appended) --> this daemon: decode (pn_iap2.c), and for every
  * new hint run hudsend (apps/hudsend) with the HUDTerminal messages (pn_nav.c). The display firmware draws the
  * arrow and the distance itself, the same way it does for the stock navigation.
@@ -12,31 +12,65 @@
  *   playnav-qnx serve  [--state DIR] [--dir PLUGIN_DIR]   run (foreground; the HMI plugin spawns it detached)
  *   playnav-qnx stop   [--state DIR]                      hides the hint, then ends the daemon
  *   playnav-qnx status [--state DIR]                      print the screen text
+ *   playnav-qnx hook-on | hook-off | hook-status [--state DIR] [--dir PLUGIN_DIR]     the iAP2 hook, see below
  *
  * PLUGIN_DIR holds hudsend and the optional playnav.conf (key=value):
- *   target=both | cluster | hud | 6wa     which displays (nbte.nav profiles); default both
- *   stale_s=60                            hide the hint after this long without bytes from the phone; 0 = never
+ *   target=auto | both | cluster | hud | 6wa   which displays (nbte.nav profiles); default auto: the displays
+ *                                         that answer (see detect_displays), kept in <state>/displays
+ *   stale_s=60                            hide the hint after this long without route guidance from the phone
+ *                                         (media updates do not count; the media list goes after as long without
+ *                                         any bytes); 0 = never
+ *   grace_s=8                             keep the last hint this long while the phone has no maneuver list or is
+ *                                         between routes (iOS sends route state 0 / rerouting between two routes)
+ *   wait_s=3                              keep the last hint this long while the new current maneuver is named but
+ *                                         not described yet (its ManeuverUpdate comes after the RouteGuidanceUpdate)
+ *   lanes=off | on                        the lane row in the 6WB lane strip (cluster only); default off: the strip's
+ *                                         size is not confirmed on a car
+ *   session_process=mm-ipod               the iAP2 process: when it was running and is gone, the CarPlay session
+ *                                         ended and the hint goes at once; empty = do not watch (default on QNX
+ *                                         mm-ipod, on the host empty)
+ *   detect_s=30                           target=auto: look for the displays again this long after none (or an
+ *                                         unsure cluster) was found or a send was not taken
+ *   proc=/proc                            tests: where the processes are listed (<proc>/<pid>/exefile)
  *   media=off | on                        the playing track on the cluster's media list at start; default off
+ *   hook=off | on                         put the iAP2 hook in front of mm-ipod at start; default off
+ *   hook_binary=PATH                      tests: the binary to wrap instead of /opt/conn/bin/carplay/mm-ipod
  *   sink=FILE                             tests: append the hudsend arguments to FILE instead of running hudsend
- *                                         (media list lines start with "-H ca@102")
- * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, playnav.log, and two switches:
+ *                                         (media list lines start with "-H ca@102"); target=auto still asks
+ *                                         <dir>/hudsend (a fake one) for the displays, without one it means both
+ * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, playnav.log, hook.log (written by
+ * the hook inside mm-ipod), hook/ (wrapper and copy), and the switches:
  *   off    exists = hints are switched off (the screen's button creates and removes it)
  *   media  exists = the media list is switched on (the screen's second button; media=on creates it at start)
  *   hud    exists = a hint is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
+ *   yield  exists = the BMW navigation guides on the cluster: PlayNav hides its hint and stays out until it is
+ *          gone (whatever knows the BMW navigation state creates it; PlayNav only reads it)
+ *   displays  target=auto: the target found (delete it and restart PlayNav to look again)
  *   hold   exists = screen.txt is left alone (tools/screen_review.py in the emulator; nothing creates it on a car)
- * The stream file is emptied once it is read to its end and has grown past 256 KB.
+ * The stream file is emptied once it is read to its end and has grown past 256 KB: read to the end once more just
+ * before, under a write lock, so a packet appended meanwhile is not cut away. Where there are no file locks (QNX
+ * /dev/shmem) the daemon leaves the file alone: the writer starts it over (libpnhook.so past 1 MB).
+ * At start an old stream is skipped when session_process is set and not running (the session that wrote it is over).
+ * The hint goes at once when the route is finished (route state arrived), the session ends (link resync, the iAP2
+ * process gone), hints are switched off, the BMW navigation takes the cluster, or the phone is silent for stale_s.
  *
- * NOT BUILT (T12.4): the hook that fills <state>/stream. The stock head unit never asks the iPhone for route
- * guidance, so without a hook in its iAP2 process (mm-ipod) the stream stays empty and this daemon shows nothing.
- * That hook is not implemented in this repo yet, so the app is marked development=yes and the installer does not
- * offer it. A public third-party hook exists (st1ng/nbtevo-carplay-advanced); installing it on one's own car is
- * the owner's decision, not this project's. This daemon is a plain reader of the stream, so it works unchanged if
- * such a stream is ever provided.
+ * The hook (T12.4): the stock head unit never asks the iPhone for route guidance, so <state>/stream stays empty
+ * unless libpnhook.so (pn_hook.c) is loaded into its iAP2 process, mm-ipod. hook=on, or "playnav-qnx hook-on", puts
+ * a wrapper script in front of mm-ipod with a path manager link (ln -sP): the script sets LD_PRELOAD and runs a copy
+ * of the original binary. Wrapper and copy live in <state>/hook (RAM) and the link is gone after a restart of the
+ * head unit, so nothing is written to the car's flash. It applies from mm-ipod's next start (the next CarPlay
+ * connection). Off by default and NOT VERIFIED ON A CAR: the app stays development=yes. If CarPlay does not start
+ * with the hook, "playnav-qnx hook-off" or a restart of the head unit brings the stock state back.
  */
 #include "pn_nav.h"
+#ifndef QNX_TARGET
+#include <errno.h>              /* stream_lock: host builds have file locks */
+#include <sys/wait.h>           /* run_hudsend_out: fork/waitpid */
+#endif
 #include "pn_list.h"
 
-#define PN_VERSION "0.2.1"
+#define PN_VERSION "0.4.0"
+#define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define STREAM_LIMIT (256 * 1024)
 #define RETRY_S 3                    /* wait this long after a failed send */
@@ -45,13 +79,32 @@
 
 static char g_state[160] = "/dev/shmem/playnav";
 static char g_dir[200] = ".";
-static char g_target[16] = "both";
+static char g_target[16] = "both";   /* the target hints go to now; with target=auto the detected one, "" none */
+static int g_auto = 1;               /* target=auto (default): find the displays (detect_displays) */
+static long g_detect_again_s = 30;   /* detect_s= */
+static long g_detect_at;             /* auto: when to look for the displays (again); -1 not planned */
+static char g_displays[16] = "searching";   /* auto: what the screen shows in place of the target */
 static char g_sink[200];
 static long g_stale_s = 60;
+static long g_grace_s = 8, g_wait_s = 3;
+static int g_lanes;                  /* lanes=on */
+#ifdef QNX_TARGET
+static char g_session_process[48] = "mm-ipod";
+#else
+static char g_session_process[48];
+#endif
+static char g_proc[200] = "/proc";
+static int g_session_alive;          /* the iAP2 process was seen running */
+static long g_process_checked;
+static long g_lost_at = -1;          /* when the shown hint stopped coming from the phone */
+static int g_lanes_shown;
+static struct pn_lane_set g_shown_lanes;
 
 static struct pn_session g_session;
 static long g_stream_offset;
 static long g_last_bytes = -1;       /* time of the last bytes from the phone */
+static long g_last_guidance = -1;    /* time of the last route guidance message (0x5201/0x5202/0x5204) */
+static unsigned long g_guidance_seen;  /* g_session.guidance_messages when g_last_guidance was set */
 static int g_shown;                  /* a hint is on the displays */
 static struct pn_hint g_shown_hint;
 static unsigned long g_sent, g_failed;
@@ -62,6 +115,8 @@ static volatile int g_stop;
 static char g_args[PN_MAX_ARGS][PN_ARG_BYTES];
 
 static int g_media;                  /* media=on */
+static int g_hook;                   /* hook=on */
+static char g_hook_binary[200] = "/opt/conn/bin/carplay/mm-ipod";
 static int g_track_shown;            /* the media list is on the cluster */
 static struct pn_track g_shown_track;
 static long g_media_retry_at;
@@ -159,19 +214,43 @@ static void load_config(void)
             *equals = 0;
             trim(key);
             trim(value);
-            if (!strcmp(key, "target") && strlen(value) < sizeof g_target)
-                snprintf(g_target, sizeof g_target, "%s", value);
+            if (!strcmp(key, "target") && strlen(value) < sizeof g_target) {
+                g_auto = !strcmp(value, "auto");
+                if (!g_auto)
+                    snprintf(g_target, sizeof g_target, "%s", value);
+            }
             else if (!strcmp(key, "stale_s"))
                 g_stale_s = strtol(value, 0, 10);
             else if (!strcmp(key, "media"))
                 g_media = !strcmp(value, "on");
+            else if (!strcmp(key, "grace_s"))
+                g_grace_s = strtol(value, 0, 10);
+            else if (!strcmp(key, "wait_s"))
+                g_wait_s = strtol(value, 0, 10);
+            else if (!strcmp(key, "lanes"))
+                g_lanes = !strcmp(value, "on");
+            else if (!strcmp(key, "session_process") && strlen(value) < sizeof g_session_process)
+                snprintf(g_session_process, sizeof g_session_process, "%s", value);
+            else if (!strcmp(key, "detect_s"))
+                g_detect_again_s = strtol(value, 0, 10) > 0 ? strtol(value, 0, 10) : 30;
+            else if (!strcmp(key, "proc"))
+                snprintf(g_proc, sizeof g_proc, "%s", value);
+            else if (!strcmp(key, "hook"))
+                g_hook = !strcmp(value, "on");
+            else if (!strcmp(key, "hook_binary") && strlen(value) < sizeof g_hook_binary)
+                snprintf(g_hook_binary, sizeof g_hook_binary, "%s", value);
             else if (!strcmp(key, "sink"))
                 snprintf(g_sink, sizeof g_sink, "%s", value);
         }
         line = next;
     }
-    if (pn_hide_args(g_target, probe) < 0 && strcmp(g_target, "both")) {
-        log_line("unknown target %s, using both", g_target);
+    if (!g_auto && pn_hide_args(g_target, probe) < 0 && strcmp(g_target, "both")) {
+        log_line("unknown target %s, using auto", g_target);
+        g_auto = 1;
+    }
+    snprintf(path, sizeof path, "%s/hudsend", g_dir);
+    if (g_auto && g_sink[0] && access(path, 0) != 0) {    /* tests: a sink without a (fake) hudsend to ask */
+        g_auto = 0;
         snprintf(g_target, sizeof g_target, "both");
     }
 }
@@ -196,9 +275,10 @@ static int send_to_sink(char **args, int count, const char *host)
     return 0;
 }
 
-#ifdef QNX_TARGET
-/* hudsend's exit status: 0 every message answered, 1 an error answer, 2 setup failed, 3 timed out; -1 not started. */
-static int run_hudsend(char **args, int count, const char *host)
+/* hudsend's exit status: 0 every message answered, 1 an error answer, 2 setup failed, 3 timed out; -1 not started.
+ * out (may be 0): what hudsend printed (the answers: "inst 0 fkt c04: ResultAck 00 1f ..."), at most out_size-1
+ * bytes. On the host it runs <dir>/hudsend too (tests put a fake one there); without one it does not start. */
+static int run_hudsend_out(char **args, int count, const char *host, char *out, size_t out_size)
 {
     static char program[260], name[] = "hudsend", t[] = "-t", seconds[] = HUDSEND_TIMEOUT, n[] = "-n",
                 client[] = "nbte-playnav", h[] = "-H", host_word[24];
@@ -206,10 +286,14 @@ static int run_hudsend(char **args, int count, const char *host)
     static char env_lib[] = "LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/opt/sys/lib";
     static char env_sock[80];
     char *argv[8 + PN_MAX_ARGS], *envp[4];
-    struct qm_inheritance inherit;
     const char *sock = getenv("SOCK");
-    int null_fd, fd_map[3], pid, status = 0, i, envc = 0, argc = 5;
+    int null_fd, pipe_fd[2] = { -1, -1 }, pid, status = 0, i, envc = 0, argc = 5;
+    size_t got = 0;
     snprintf(program, sizeof program, "%s/hudsend", g_dir);
+    if (out && out_size)
+        out[0] = 0;
+    if (access(program, 0) != 0)
+        return -1;
     argv[0] = name; argv[1] = t; argv[2] = seconds; argv[3] = n; argv[4] = client;
     if (host) {
         snprintf(host_word, sizeof host_word, "%s", host);
@@ -229,31 +313,194 @@ static int run_hudsend(char **args, int count, const char *host)
     null_fd = open("/dev/null", O_RDWR);
     if (null_fd < 0)
         return -1;
-    fd_map[0] = fd_map[1] = fd_map[2] = null_fd;
-    memset(&inherit, 0, sizeof inherit);
-    pid = spawn(program, 3, fd_map, &inherit, argv, envp);
+    if (out && out_size > 1 && pipe(pipe_fd) != 0)
+        pipe_fd[0] = pipe_fd[1] = -1;
+#ifdef QNX_TARGET
+    {
+        struct qm_inheritance inherit;
+        int fd_map[3];
+        fd_map[0] = fd_map[2] = null_fd;
+        fd_map[1] = pipe_fd[1] >= 0 ? pipe_fd[1] : null_fd;
+        memset(&inherit, 0, sizeof inherit);
+        pid = spawn(program, 3, fd_map, &inherit, argv, envp);
+    }
+#else
+    pid = fork();
+    if (pid == 0) {
+        dup2(null_fd, 0);
+        dup2(pipe_fd[1] >= 0 ? pipe_fd[1] : null_fd, 1);
+        dup2(null_fd, 2);
+        execve(program, argv, envp);
+        _exit(127);
+    }
+#endif
     close(null_fd);
+    if (pipe_fd[1] >= 0)
+        close(pipe_fd[1]);
+    if (pid > 0 && pipe_fd[0] >= 0) {
+        ssize_t r;
+        char drop[256];
+        while ((r = read(pipe_fd[0], got + 1 < out_size ? out + got : drop,
+                         got + 1 < out_size ? out_size - 1 - got : sizeof drop)) > 0)
+            if (got + 1 < out_size)
+                got += (size_t)r;
+        out[got] = 0;
+    }
+    if (pipe_fd[0] >= 0)
+        close(pipe_fd[0]);
     if (pid <= 0)
         return -1;
     if (waitpid(pid, &status, 0) != pid)
         return -1;
-    return (status & 0x7F) ? -1 : (status >> 8) & 0xFF;
+    return (status & 0x7F) ? -1 : ((status >> 8) & 0xFF) == 127 ? -1 : (status >> 8) & 0xFF;
 }
-#else
+
 static int run_hudsend(char **args, int count, const char *host)
 {
+#ifdef QNX_TARGET
+    return run_hudsend_out(args, count, host, 0, 0);
+#else
     (void)args;
     (void)count;
     (void)host;
-    return -1;                       /* host build: only the sink */
-}
+    return -1;                       /* host build: displays only through the sink */
 #endif
+}
+
+/* ---- target=auto: which displays answer ------------------------------------------------------------------ *
+ * HUDTerminal (FBlock 0x82) instance 0 is the cluster, instance 2 the HUD. hudsend sends only when every instance
+ * it is given is on the bus, so "both" on a car without 82.02 shows nothing at all: each instance is asked on its
+ * own instead, with ImageGetSize (0xC04, it only reads) on the nav plane:
+ *   [00 1f 01] answered (ResultAck)            the 6WB form: a 6WB cluster (on the F10 0x1F is 221 x 158)
+ *   refused, [00 05] (the 6WA form) answered   a 6WA cluster (F54 and the like)
+ *   both refused                               the instance is there, its handles are not (yet): the BMW navigation
+ *                                              sets them up; taken as a 6WB and asked again in DETECT_AGAIN_S
+ *   no answer (hudsend timed out)              no such display
+ * The HUD is asked in the 6WB form only (a 6WA car is cluster-only here). 82.02 is hosted by the 6WB itself on
+ * some cars, so an answer there does not prove HUD hardware: hints to a missing HUD go nowhere and cost nothing.
+ * The result goes to <state>/displays (the target name) and is used from there at the next start; a send the
+ * displays do not take makes PlayNav look again (at most every DETECT_AGAIN_S). */
+#define DETECT_AGAIN_S g_detect_again_s
+
+/* 0 answered, 1 refused, 3 no answer, -1 hudsend did not work (2: no MOST server). */
+static void hud_claim(int on);
+
+static int probe(const char *message, char *answer, size_t answer_size)
+{
+    char word[32], *args[1];
+    int code;
+    snprintf(word, sizeof word, "%s", message);
+    args[0] = word;
+    code = run_hudsend_out(args, 1, 0, answer, answer_size);
+    if (code == 2)
+        code = -1;
+    log_line("probe %s: %s", message, code == 0 ? "answered" : code == 1 ? "refused" : code == 3 ? "no answer"
+                                                                                       : "hudsend did not work");
+    return code;
+}
+
+static const char *displays_label(const char *target)
+{
+    return !strcmp(target, "both") ? "6WB+HUD" : !strcmp(target, "cluster") ? "6WB" : !strcmp(target, "6wa") ? "6WA"
+         : !strcmp(target, "hud") ? "HUD" : "none";
+}
+
+static void use_displays(const char *target)
+{
+    char path[200];
+    snprintf(g_target, sizeof g_target, "%s", target);
+    snprintf(g_displays, sizeof g_displays, "%s", displays_label(target));
+    path_in_state(path, sizeof path, "displays");
+    if (target[0])
+        write_whole(path, target);
+    else
+        unlink(path);
+}
+
+static void detect_displays(void)
+{
+    char answer[256];
+    int cluster, hud, wide = 0, unsure = 0;
+    const char *target;
+    cluster = probe("0:C04:6:001F01", answer, sizeof answer);
+    if (cluster == 1) {
+        if (probe("0:C04:6:0005", answer, sizeof answer) == 0)
+            wide = 1;
+        else
+            unsure = 1;                  /* there, but without its handles yet */
+        cluster = 0;
+    }
+    hud = wide ? 3 : probe("2:C04:6:001F01", answer, sizeof answer);
+    if (hud == 1)
+        hud = 0;
+    if (cluster < 0 || hud < 0) {        /* hudsend did not work: nothing learned */
+        snprintf(g_result, sizeof g_result, "Displays: hudsend did not run");
+        g_detect_at = (long)time(0) + DETECT_AGAIN_S;
+        return;
+    }
+    target = wide ? "6wa" : cluster == 0 && hud == 0 ? "both" : cluster == 0 ? "cluster" : hud == 0 ? "hud" : "";
+    if (strcmp(target, g_target) && g_shown) {
+        /* the old target's hint stays where it is until it is hidden there */
+        char *args[PN_MAX_ARGS];
+        int count = pn_hide_args(g_target, g_args), i;
+        for (i = 0; i < count; i++)
+            args[i] = g_args[i];
+        if (count > 0)
+            g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
+        g_shown = 0;
+        hud_claim(0);
+    }
+    if (g_lanes_shown && pn_lane_args(target, 0, g_args) <= 0) {     /* the new target has no lane strip */
+        char *args[PN_MAX_ARGS];
+        int count = pn_lane_args(g_target, 0, g_args), i;
+        for (i = 0; i < count; i++)
+            args[i] = g_args[i];
+        if (count > 0)
+            g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
+        g_lanes_shown = 0;
+    }
+    use_displays(target);
+    g_detect_at = !target[0] || unsure ? (long)time(0) + DETECT_AGAIN_S : -1;
+    snprintf(g_result, sizeof g_result, target[0] ? "Displays found: %s%s" : "Displays: none answered",
+             g_displays, unsure ? "?" : "");
+    log_line("%s", g_result);
+}
+
+/* At start: the displays found last time, else look now. */
+static void start_displays(void)
+{
+    char path[200], text[16], probe_args[1][PN_ARG_BYTES];
+    if (!g_auto)
+        return;
+    path_in_state(path, sizeof path, "displays");
+    if (read_small(path, text, sizeof text) > 0) {
+        trim(text);
+        if (pn_hide_args(text, probe_args) > 0) {
+            use_displays(text);
+            g_detect_at = -1;
+            log_line("displays from the last run: %s", text);
+            return;
+        }
+    }
+    g_target[0] = 0;
+    g_detect_at = 0;
+}
+
+/* A send the displays did not take: look again (the car may have more or fewer displays than found). */
+static void detect_after_failure(void)
+{
+    long soon = (long)time(0) + DETECT_AGAIN_S;
+    if (g_auto && (g_detect_at < 0 || g_detect_at > soon))
+        g_detect_at = soon;
+}
 
 /* 1 when the displays took the messages. */
 static int send_args(int count, const char *what)
 {
     char *args[PN_MAX_ARGS];
     int code, i;
+    if (count < 0)                   /* target=auto and no display found: nothing to send to */
+        return 0;
     for (i = 0; i < count; i++)
         args[i] = g_args[i];
     code = g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
@@ -271,6 +518,8 @@ static int send_args(int count, const char *what)
     else
         snprintf(g_result, sizeof g_result, "Display: error (%d)", code);
     log_line("%s: %s", what, g_result);
+    if (code > 0)
+        detect_after_failure();
     return 0;
 }
 
@@ -282,18 +531,18 @@ static int same_hint(const struct pn_hint *a, const struct pn_hint *b)
 /* Brings the displays to the wanted hint (0 = none); a failed send is tried again after RETRY_S. */
 /* The HUD tachometer (apps/hudtach) draws in the same nav area and gives way while the state file "hud" exists:
  * set before the first hint goes out (with a pause for a tachometer frame already on its way), removed after the
- * hint is hidden. The cluster-only target leaves the HUD alone. */
+ * hint is hidden. A target without the HUD (cluster, 6wa) leaves it alone. */
 static void hud_claim(int on)
 {
     char path[200];
     int fd;
-    if (!strcmp(g_target, "cluster"))
-        return;
     path_in_state(path, sizeof path, "hud");
     if (!on) {
         unlink(path);
         return;
     }
+    if (strcmp(g_target, "both") && strcmp(g_target, "hud"))
+        return;
     fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (fd >= 0)
         close(fd);
@@ -352,7 +601,116 @@ static void show_track(const struct pn_track *wanted)
         g_shown_track = *wanted;
 }
 
+/* Brings the lane strip to the wanted row (0 = none). */
+static void show_lanes(const struct pn_lane_set *wanted)
+{
+    int count;
+    if ((long)time(0) < g_retry_at)
+        return;
+    if (wanted ? g_lanes_shown && !memcmp(wanted, &g_shown_lanes, sizeof *wanted) : !g_lanes_shown)
+        return;
+    count = pn_lane_args(g_target, wanted, g_args);
+    if (count > 0 && !send_args(count, wanted ? "lanes" : "lanes hide"))
+        return;
+    g_lanes_shown = wanted != 0;
+    if (wanted)
+        g_shown_lanes = *wanted;
+}
+
+/* 1 when a process whose program is named `name` runs: <proc>/<pid>/exefile holds its path. */
+static int process_runs(const char *name)
+{
+    char path[260], exe[260];
+    void *entry;
+    DIR *dir = opendir(g_proc);
+    int found = 0;
+    if (!dir)
+        return 0;
+    while (!found && (entry = readdir(dir)) != 0) {
+        const char *pid = qm_dirent_name(entry), *base;
+        if (pid[0] < '0' || pid[0] > '9')
+            continue;
+        snprintf(path, sizeof path, "%s/%s/exefile", g_proc, pid);
+        if (read_small(path, exe, sizeof exe) <= 0)
+            continue;
+        trim(exe);
+        base = strrchr(exe, '/');
+        found = !strcmp(base ? base + 1 : exe, name);
+    }
+    closedir(dir);
+    return found;
+}
+
+/* The CarPlay session ended when the iAP2 process that was running is gone: forget the route and the track. */
+static void watch_session(void)
+{
+    long now = (long)time(0);
+    int alive;
+    if (!g_session_process[0] || now - g_process_checked < PROCESS_CHECK_S)
+        return;
+    g_process_checked = now;
+    alive = process_runs(g_session_process);
+    if (g_session_alive && !alive) {
+        log_line("%s ended: route forgotten", g_session_process);
+        pn_session_init(&g_session);
+    }
+    g_session_alive = alive;
+}
+
+static const char *route_note(int route_state)
+{
+    switch (route_state) {
+    case PN_NO_ROUTE_SET: return "no route";
+    case PN_ARRIVED: return "arrived";
+    case PN_LOADING: return "loading route";
+    case PN_LOCATING: return "locating";
+    case PN_REROUTING: return "rerouting";
+    }
+    return "";
+}
+
+/* The hint to show now: the phone's, or the last one kept through a gap (grace_s) or while the next maneuver is
+ * not described yet (wait_s); 0 = hide. *note says why a hint is kept or hidden. */
+static const struct pn_hint *wanted_hint(const struct pn_hint *hint, int have, const char **note)
+{
+    long now = (long)time(0), limit;
+    int why = pn_why(&g_session);
+    *note = route_note(g_session.route_state);
+    if (have && why != PN_WHY_ARRIVED) {
+        g_lost_at = -1;
+        return hint;
+    }
+    if (!g_shown || (why != PN_WHY_GAP && why != PN_WHY_WAITING))
+        return 0;
+    if (g_lost_at < 0)
+        g_lost_at = now;
+    limit = why == PN_WHY_WAITING ? g_wait_s : g_grace_s;
+    if (why == PN_WHY_WAITING)
+        *note = "next maneuver";
+    return now - g_lost_at < limit ? &g_shown_hint : 0;
+}
+
 /* ---- stream and screen -------------------------------------------------------------------------------------- */
+/* The whole-file write lock around emptying the stream: 1 = go on (locked), 0 = the writer holds it, try at the
+ * next poll. QNX /dev/shmem has no file locks (qnxmini.h has no F_SETLK): there the daemon never cuts the file, a
+ * packet appended between its last read and the cut would be lost. The writer starts the file over instead
+ * (libpnhook.so past 1 MB) and the daemon follows (size < offset). lock = 0 lets go. */
+static int stream_lock(int fd, int lock)
+{
+#ifdef F_SETLK
+    struct flock range;
+    memset(&range, 0, sizeof range);
+    range.l_type = lock ? F_WRLCK : F_UNLCK;
+    range.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &range) == 0 || !lock)
+        return 1;
+    return errno != EAGAIN && errno != EACCES;
+#else
+    (void)fd;
+    return !lock;
+#endif
+}
+
 static void read_stream(void)
 {
     unsigned char data[2048];
@@ -372,16 +730,47 @@ static void read_stream(void)
         g_stream_offset += got;
         any = 1;
     }
+    if (g_stream_offset > STREAM_LIMIT && stream_lock(fd, 1)) {
+        while ((got = (int)read(fd, data, sizeof data)) > 0) {   /* what came in since: before the cut */
+            pn_feed(&g_session, data, got);
+            g_stream_offset += got;
+            any = 1;
+        }
+        if ((long)lseek(fd, 0, SEEK_END) == g_stream_offset && ftruncate(fd, 0) == 0)
+            g_stream_offset = 0;
+        stream_lock(fd, 0);
+    }
     if (any)
         g_last_bytes = (long)time(0);
-    if (g_stream_offset > STREAM_LIMIT && (long)lseek(fd, 0, SEEK_END) == g_stream_offset) {
-        ftruncate(fd, 0);
-        g_stream_offset = 0;
+    if (g_session.guidance_messages != g_guidance_seen) {
+        g_guidance_seen = g_session.guidance_messages;
+        g_last_guidance = (long)time(0);
     }
     close(fd);
 }
 
-static void write_screen(const struct pn_hint *hint, const struct pn_track *track, int enabled, int media)
+/* At start: skip what an earlier session left in the stream, when there is a process to tell (session_process set
+ * and not running). With it running, or nothing to watch, read from the start: the route may be in it. */
+static void skip_old_stream(void)
+{
+    char path[200];
+    int fd;
+    if (!g_session_process[0] || process_runs(g_session_process))
+        return;
+    path_in_state(path, sizeof path, "stream");
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    g_stream_offset = (long)lseek(fd, 0, SEEK_END);
+    close(fd);
+    if (g_stream_offset > 0)
+        log_line("old stream skipped (%ld bytes, %s not running)", g_stream_offset, g_session_process);
+}
+
+static int hook_is_on(void);
+
+static void write_screen(const struct pn_hint *hint, const struct pn_track *track, int enabled, int media,
+                         const struct pn_lane_set *lanes, const char *note)
 {
     char text[PN_SCREEN_BYTES], path[200];
     struct pn_view view;
@@ -390,7 +779,7 @@ static void write_screen(const struct pn_hint *hint, const struct pn_track *trac
         return;
     }
     view.enabled = enabled;
-    view.target = g_target;
+    view.target = g_auto ? g_displays : g_target;
     view.hint = hint;
     view.shown = g_shown;
     view.age_s = g_last_bytes < 0 ? -1 : (long)time(0) - g_last_bytes;
@@ -400,12 +789,172 @@ static void write_screen(const struct pn_hint *hint, const struct pn_track *trac
     view.last_result = g_result;
     view.media = media;
     view.track = track;
+    view.lanes = lanes;
+    view.note = note;
+    view.hook = hook_is_on();
     pn_screen(&view, text, sizeof text);
     if (!strcmp(text, g_last_screen))
         return;
     snprintf(g_last_screen, sizeof g_last_screen, "%s", text);
     path_in_state(path, sizeof path, "screen.txt");
     write_whole(path, text);
+}
+
+/* ---- the iAP2 hook ------------------------------------------------------------------------------------------- */
+#ifdef QNX_TARGET
+int pathmgr_symlink(const char *path, const char *symlink);     /* ln -sP: lives in the path manager, not on disk */
+int pathmgr_unlink(const char *path);
+int chmod(const char *path, mode_t mode);
+#endif
+
+static void hook_paths(char *wrapper, char *copy, char *library, size_t capacity)
+{
+    const char *name = strrchr(g_hook_binary, '/');
+    name = name ? name + 1 : g_hook_binary;
+    snprintf(wrapper, capacity, "%s/hook/%s.sh", g_state, name);
+    snprintf(copy, capacity, "%s/hook/%s", g_state, name);      /* the same name: other processes look it up */
+    snprintf(library, capacity, "%s/libpnhook.so", g_dir);
+}
+
+/* 1 when our wrapper is in place (from the next start of mm-ipod on). */
+static int hook_is_on(void)
+{
+    char wrapper[260], copy[260], library[260];
+    hook_paths(wrapper, copy, library, sizeof wrapper);
+    return access(wrapper, 0) == 0;
+}
+
+/* 1 when the file at the binary's path is a script: ours, or somebody else's wrapper. */
+static int hook_binary_is_script(void)
+{
+    char start[4];
+    int fd = open(g_hook_binary, O_RDONLY), got;
+    if (fd < 0)
+        return 0;
+    got = (int)read(fd, start, 2);
+    close(fd);
+    return got == 2 && start[0] == '#' && start[1] == '!';
+}
+
+static long file_size(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    long size;
+    if (fd < 0)
+        return -1;
+    size = (long)lseek(fd, 0, SEEK_END);
+    close(fd);
+    return size;
+}
+
+static int copy_file(const char *from, const char *to)
+{
+    char data[4096];
+    int in = open(from, O_RDONLY), out, got = 0, good = 0;
+    if (in < 0)
+        return -1;
+    out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out >= 0) {
+        while ((got = (int)read(in, data, sizeof data)) > 0) {
+            if (write(out, data, (size_t)got) != got)
+                break;
+            good = 1;
+        }
+        close(out);
+    }
+    close(in);
+    if (out < 0 || got != 0 || !good) {
+        unlink(to);
+        return -1;
+    }
+    chmod(to, 0755);
+    return 0;
+}
+
+/* 0 when the hook is in place (or was); the outcome in words either way. */
+static int hook_on(char *message, size_t capacity)
+{
+    char wrapper[260], copy[260], library[260], folder[200], script[1200];
+    int n;
+    hook_paths(wrapper, copy, library, sizeof wrapper);
+    if (access(library, 0) != 0) {
+        snprintf(message, capacity, "hook: no %s", library);
+        return 1;
+    }
+    if (hook_binary_is_script()) {
+        if (access(wrapper, 0) == 0) {
+            snprintf(message, capacity, "hook: already on");
+            return 0;
+        }
+        snprintf(message, capacity, "hook: %s is somebody else's script, left alone", g_hook_binary);
+        return 1;
+    }
+    mkdir(g_state, 0775);
+    path_in_state(folder, sizeof folder, "hook");
+    mkdir(folder, 0775);
+    /* A copy from an earlier hook-on is kept: an mm-ipod may be running from it. */
+    if ((file_size(copy) <= 0 || file_size(copy) != file_size(g_hook_binary)) && copy_file(g_hook_binary, copy) != 0) {
+        snprintf(message, capacity, "hook: cannot copy %s", g_hook_binary);
+        return 1;
+    }
+    /* Should the copy be gone, the script runs the binary from the disk itself (/fs/sda0, past the link). */
+    n = snprintf(script, sizeof script,
+                 "#!/bin/ksh\n# PlayNav: %s with libpnhook.so (route guidance for the instrument cluster)\n"
+                 "L=%s\nB=%s\n[ -x $B ] || B=/fs/sda0%s\n"
+                 "[ -f $L ] && export LD_PRELOAD=$L${LD_PRELOAD:+:$LD_PRELOAD}\n"
+                 "export PNHOOK_STREAM=%s/stream PNHOOK_LOG=%s/hook.log\nexec $B \"$@\"\n",
+                 g_hook_binary, library, copy, g_hook_binary, g_state, g_state);
+    if (n < 0 || n >= (int)sizeof script) {
+        snprintf(message, capacity, "hook: paths too long");
+        return 1;
+    }
+    write_whole(wrapper, script);
+    chmod(wrapper, 0755);
+#ifdef QNX_TARGET
+    if (pathmgr_symlink(wrapper, g_hook_binary) != 0 || !hook_binary_is_script()) {
+        pathmgr_unlink(g_hook_binary);
+        unlink(wrapper);
+        snprintf(message, capacity, "hook: the path manager did not take the link");
+        return 1;
+    }
+    snprintf(message, capacity, "hook: on from the next CarPlay connection");
+#else
+    snprintf(message, capacity, "hook: wrapper written (the link exists only on QNX)");
+#endif
+    return 0;
+}
+
+static int hook_off(char *message, size_t capacity)
+{
+    char wrapper[260], copy[260], library[260];
+    hook_paths(wrapper, copy, library, sizeof wrapper);
+    if (access(wrapper, 0) != 0) {
+        snprintf(message, capacity, "hook: was not on");
+        return 0;
+    }
+#ifdef QNX_TARGET
+    pathmgr_unlink(g_hook_binary);
+#endif
+    unlink(wrapper);                 /* the copy stays: an mm-ipod started through the wrapper may still run from it */
+    snprintf(message, capacity, "hook: off from the next CarPlay connection");
+    return 0;
+}
+
+static int cmd_hook(const char *command)
+{
+    char message[300];
+    int code;
+    load_config();
+    if (!strcmp(command, "hook-on")) {
+        code = hook_on(message, sizeof message);
+    } else if (!strcmp(command, "hook-off")) {
+        code = hook_off(message, sizeof message);
+    } else {
+        code = hook_is_on() ? 0 : 1;
+        snprintf(message, sizeof message, "hook: %s", code ? "off" : "on");
+    }
+    printf("%s\n", message);
+    return code;
 }
 
 /* ---- commands ----------------------------------------------------------------------------------------------- */
@@ -468,29 +1017,56 @@ static int cmd_serve(void)
     snprintf(text, sizeof text, "%d\n", (int)getpid());
     write_whole(path, text);
     load_config();
+    start_displays();
     hud_claim(0);                    /* left over from a run that did not end cleanly */
     pn_session_init(&g_session);
+    skip_old_stream();
     if (g_media) {
         path_in_state(path, sizeof path, "media");
         write_whole(path, "");
     }
     signal(SIGNAL_TERMINATE, on_terminate);
-    log_line("playnav " PN_VERSION " start: target=%s stale_s=%ld media=%s%s", g_target, g_stale_s,
-             g_media ? "on" : "off", g_sink[0] ? " (sink)" : "");
+    if (g_hook) {
+        char message[300];
+        hook_on(message, sizeof message);
+        log_line("%s", message);
+    }
+    log_line("playnav " PN_VERSION " start: target=%s stale_s=%ld grace_s=%ld wait_s=%ld lanes=%s media=%s "
+             "session_process=%s%s", g_auto ? "auto" : g_target, g_stale_s, g_grace_s, g_wait_s, g_lanes ? "on" : "off",
+             g_media ? "on" : "off", g_session_process[0] ? g_session_process : "-", g_sink[0] ? " (sink)" : "");
     while (!g_stop) {
         struct pn_hint hint;
         struct pn_track track;
-        int enabled = !state_has("off"), media = state_has("media"), have, have_track, stale;
+        struct pn_lane_set lanes;
+        const struct pn_hint *wanted;
+        const char *note = "";
+        int enabled = !state_has("off"), media = state_has("media"), yielding = state_has("yield");
+        int have, have_track, have_lanes, stale;
+        if (g_auto && g_detect_at >= 0 && (long)time(0) >= g_detect_at)
+            detect_displays();
         read_stream();
+        watch_session();
         have = pn_hint(&g_session, &hint);
-        stale = g_stale_s > 0 && g_last_bytes >= 0 && (long)time(0) - g_last_bytes >= g_stale_s;
-        show(enabled && have && !stale ? &hint : 0);
+        stale = g_stale_s > 0 && g_last_guidance >= 0 && (long)time(0) - g_last_guidance >= g_stale_s;
+        wanted = wanted_hint(&hint, have, &note);
+        if (yielding)
+            note = "BMW nav guides";
+        if (!enabled || stale || yielding)
+            wanted = 0;
+        have_lanes = wanted && pn_lanes(&g_session, &lanes);
+        if (!wanted || !g_lanes)
+            show_lanes(0);                   /* the row goes before the arrow */
+        show(wanted);
+        if (wanted && g_lanes && g_shown)
+            show_lanes(have_lanes ? &lanes : 0);
         have_track = pn_track(&g_session, &track);
-        show_track(media && enabled && !stale && have_track ? &track : 0);
-        write_screen(have ? &hint : 0, have_track ? &track : 0, enabled, media);
+        show_track(media && enabled && have_track && !(g_stale_s > 0 && g_last_bytes >= 0
+                                                       && (long)time(0) - g_last_bytes >= g_stale_s) ? &track : 0);
+        write_screen(wanted ? wanted : have ? &hint : 0, have_track ? &track : 0, enabled, media, have_lanes ? &lanes : 0, note);
         usleep(POLL_US);
     }
     g_retry_at = g_media_retry_at = 0;
+    show_lanes(0);
     show(0);
     show_track(0);
     log_line("stopped");
@@ -517,6 +1093,9 @@ int main(int argc, char **argv)
         return cmd_stop();
     if (!strcmp(command, "status"))
         return cmd_status();
-    printf("playnav " PN_VERSION "\nusage: playnav-qnx serve|stop|status [--state DIR] [--dir PLUGIN_DIR]\n");
+    if (!strcmp(command, "hook-on") || !strcmp(command, "hook-off") || !strcmp(command, "hook-status"))
+        return cmd_hook(command);
+    printf("playnav " PN_VERSION "\nusage: playnav-qnx serve|stop|status|hook-on|hook-off|hook-status"
+           " [--state DIR] [--dir PLUGIN_DIR]\n");
     return 64;
 }

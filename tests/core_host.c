@@ -1,6 +1,9 @@
 /* core_host.c - host CLI around pn_iap2.c / pn_nav.c for tests/test_playnav.py and tools/screen_review.py:
  *   core_host decode CHUNK < stream      the hint after every CHUNK bytes, one line each ("-" = none)
  *   core_host media CHUNK < stream       the media list arguments after every CHUNK bytes ("-" = no track)
+ *   core_host route CHUNK < stream       after every CHUNK bytes: why route_state lanes ("-" = no lane row), where
+ *                                        lanes are status/highlight/angle,angle;... ("x" = no highlight)
+ *   core_host lanes TARGET STATUS[/HIGHLIGHT[/ANGLE,...]]...   the lane strip arguments ("none" = hide)
  *   core_host show TARGET ARROW DISTANCE UNIT [text]      the HudSend arguments, space separated
  *   core_host hide TARGET
  *   core_host screen ENABLED TARGET AGE MESSAGES SENT FAILED RESULT MEDIA TITLE INDEX COUNT [ARROW DISTANCE UNIT ROAD SHOWN]
@@ -66,6 +69,54 @@ int main(int argc, char **argv)
         printf("%s %s %s\n", list[0], list[1], list[2]);
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "route")) {
+        static struct pn_session session;
+        static const char *const whys[] = { "hint", "nothing", "gap", "waiting", "arrived" };
+        struct pn_lane_set lanes;
+        unsigned char chunk[4096];
+        size_t size = (size_t)strtol(argv[2], 0, 10), got;
+        int k, a;
+        pn_session_init(&session);
+        while ((got = fread(chunk, 1, size, stdin)) > 0) {
+            pn_feed(&session, chunk, (int)got);
+            printf("%s %d ", whys[pn_why(&session)], session.route_state);
+            if (!pn_lanes(&session, &lanes))
+                printf("-");
+            for (k = 0; pn_lanes(&session, &lanes) && k < lanes.count; k++) {
+                const struct pn_lane *lane = &lanes.lanes[k];
+                if (lane->has_highlight)
+                    printf("%s%d/%d/", k ? ";" : "", lane->status, lane->highlight);
+                else
+                    printf("%s%d/x/", k ? ";" : "", lane->status);
+                for (a = 0; a < lane->angle_count; a++)
+                    printf("%s%d", a ? "," : "", lane->angles[a]);
+            }
+            printf("\n");
+        }
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "lanes")) {
+        static struct pn_lane_set lanes;
+        int k;
+        memset(&lanes, 0, sizeof lanes);
+        for (k = 3; k < argc && strcmp(argv[3], "none") && lanes.count < PN_LANES; k++) {
+            struct pn_lane *lane = &lanes.lanes[lanes.count++];
+            char *at = argv[k];
+            lane->status = (int)strtol(at, &at, 10);
+            if (*at == '/' && at[1] != '/') {
+                lane->has_highlight = 1;
+                lane->highlight = (int)strtol(at + 1, &at, 10);
+            } else if (*at == '/') {
+                at++;
+            }
+            while (*at == '/' || *at == ',')
+                if (lane->angle_count < PN_LANE_ANGLES)
+                    lane->angles[lane->angle_count++] = (int)strtol(at + 1, &at, 10);
+                else
+                    break;
+        }
+        return print_args(pn_lane_args(argv[2], lanes.count ? &lanes : 0, g_args));
+    }
     if ((argc == 6 || argc == 7) && !strcmp(argv[1], "show")) {
         fill_hint(&hint, argv + 3);
         return print_args(pn_show_args(argv[2], &hint, argc == 7, g_args));
@@ -85,6 +136,9 @@ int main(int argc, char **argv)
         view.last_result = argv[8];
         view.hint = 0;
         view.shown = 0;
+        view.lanes = 0;
+        view.note = "";
+        view.hook = -1;
         view.media = (int)strtol(argv[9], 0, 10);
         snprintf(track.title, sizeof track.title, "%s", argv[10]);
         track.has_index = track.has_count = strtol(argv[11], 0, 10) >= 0;

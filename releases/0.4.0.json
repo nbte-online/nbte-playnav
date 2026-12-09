@@ -1,0 +1,12 @@
+{
+  "name": "PlayNav",
+  "version": "0.4.0",
+  "sha256": "5096c8bc5f58a75ac3623d58bfef09b994206d7984f8653993b10671810dc5d4",
+  "bytes": 109439,
+  "files": 8,
+  "released": "2026-12-09",
+  "notes": [
+    "Own iAP2 hook for the CarPlay route (not yet verified on a car); listed in Apps"
+  ],
+  "requires": []
+}
