@@ -1,82 +1,90 @@
-# PlayNav — стрілки маневрів CarPlay на приборці та проєкції («CarPlay Hints»)
+# PlayNav — CarPlay turn-by-turn arrows on the cluster and head-up display ("CarPlay Hints")
 
-Статус: **у розробці. На авто не працює.** В емуляторі на синтетичному потоці працює все, що йде *після*
-декодованого маневру: розбір, підказки на приборці й проєкції, пріоритет над тахометром. Бракує одного — джерела
-даних.
+Status: **in development. Does not work on a car.** In the emulator, on a synthetic stream, everything *after* the
+decoded maneuver works: parsing, the hints on the cluster and the HUD, priority over the tachometer. One thing is
+missing — the data source.
 
-## Чого бракує (T12.4, не зроблено)
+Українською: [README.uk.md](README.uk.md).
 
-Штатний блок не просить iPhone про дані маршруту, тож телефон їх і не шле. Щоб вони пішли, потрібен **гачок** —
-бібліотека в процесі iAP2 блока (`mm-ipod`), яка на льоту заявляє телефону дисплей маршруту і вставляє запит на
-оновлення. Без нього `stream` завжди порожній і PlayNav нема що показувати.
+## What's missing (T12.4, not done)
 
-Цей гачок у цьому репозиторії поки **не реалізований**, тому джерела даних немає і PlayNav лишається в розробці.
+The stock head unit does not ask the iPhone for route data, so the phone does not send it. For it to be sent, a
+**hook** is needed — a library in the head unit's iAP2 process (`mm-ipod`) that declares a route display to the
+phone on the fly and inserts a request for updates. Without it `stream` is always empty and PlayNav has nothing to
+show.
 
-Публічне стороннє рішення, яке цей крок робить, існує: `st1ng/nbtevo-carplay-advanced` (`src/rghook.c`,
-PolyForm Noncommercial). Якщо власник підніме такий потік сам, PlayNav зможе його споживати:
-демон читає `/dev/shmem/playnav/stream`, формат — у `pn_iap2.c` / `docs/carplay-nav.md`. 
-Ми також працюємо над подібним рішенням.
+This hook is **not implemented** in this repository yet, so there is no data source and PlayNav stays in
+development.
 
-Інсталятор показує PlayNav зі статусом «у розробці» й **не дає його встановити** (`nbtapp.ini` `development=yes`).
+A public third-party solution that does this step exists: `st1ng/nbtevo-carplay-advanced` (`src/rghook.c`,
+PolyForm Noncommercial). If the owner brings up such a stream, PlayNav can consume it: the daemon
+reads `/dev/shmem/playnav/stream`, the format is in `pn_iap2.c` / `docs/carplay-nav.md`.
+We are also working on a similar solution.
 
-Номери повідомлень iAP2 теж узяті з чужих описів і не звірені із записом справжньої сесії (T12.1).
-Деталі й джерела — `docs/carplay-nav.md`.
+The installer shows PlayNav with the status "in development" and **does not offer to install it** (`nbtapp.ini`
+`development=yes`).
 
-## Як це працює
+The iAP2 message numbers are also taken from third-party descriptions and are not verified against a recording of
+a real session (T12.1). Details and sources — `docs/carplay-nav.md`.
+
+## How it works
 
 ```
-iPhone --iAP2 route guidance--> процес iAP2 голови --(гачок, ще не зроблений)--> /dev/shmem/playnav/stream
-   --> playnav-qnx: розбір (pn_iap2.c) --> підказка (стрілка, відстань, одиниця)
-   --> hudsend (apps/hudsend): повідомлення HUDTerminal (pn_nav.c) --> приборка 6WB / HUD малюють самі
+iPhone --iAP2 route guidance--> head unit's iAP2 process --(hook, not done yet)--> /dev/shmem/playnav/stream
+   --> playnav-qnx: parse (pn_iap2.c) --> hint (arrow, distance, unit)
+   --> hudsend (apps/hudsend): HUDTerminal messages (pn_nav.c) --> the 6WB cluster / HUD draw it themselves
 ```
 
-- `playnav-qnx` — демон. Плагін запускає його під час завантаження HMI, тож підказки працюють і без відкритого
-  екрана. Читає файл `stream` (байти телефон → голова, дописуються в кінець), на кожну нову підказку запускає
-  `hudsend`. Якщо стрілка та сама, шле лише тексти відстані. Ховає підказку, коли маршруту немає, коли телефон
-  мовчить `stale_s` секунд, коли підказки вимкнено і при зупинці.
-- `libPlayNav.so` (файл `PlayNav`) — екран у меню Media/Radio: стан, поточна підказка, трек, лічильники, кнопки
-  «Hints on / off» і «Media list on / off».
-- Медіасписок (0.2.0, вимкнено за замовчуванням): демон читає з того самого потоку NowPlayingUpdate і тримає
-  список приборки (KIList, FBlock 0xCA) в ногу з треком: сусідні треки показує, коли вони вже грали, інакше
-  «назва / n/N виконавець». Деталі й відкриті питання — `docs/media-list-carplay-cluster.md`.
-- Підказка ніколи не вгадується: без типу маневру чи тексту відстані від телефона нічого не показуємо.
-- У авто нічого не пишеться, крім повідомлень HUDTerminal до приборки/HUD (ті самі, що шле штатна навігація).
+- `playnav-qnx` — a daemon. The plugin starts it as the HMI loads, so hints work without the screen open. It reads
+  the `stream` file (phone-to-head bytes, appended), and runs `hudsend` on each new hint. If the arrow is the same,
+  it sends only the distance texts. It hides the hint when there is no route, when the phone is silent for `stale_s`
+  seconds, when hints are off, and on stop.
+- `libPlayNav.so` (file `PlayNav`) — the screen in the Media/Radio menu: status, the current hint, the track,
+  counters, and the "Hints on / off" and "Media list on / off" buttons.
+- Media list (0.2.0, off by default): the daemon reads NowPlayingUpdate from the same stream and keeps the cluster
+  list (KIList, FBlock 0xCA) in step with the track: it shows neighbouring tracks once they have played, otherwise
+  "title / n/N artist". Details and open questions — `docs/media-list-carplay-cluster.md`.
+- A hint is never guessed: without a maneuver type or distance text from the phone, nothing is shown.
+- Nothing is written to the car except the HUDTerminal messages to the cluster/HUD (the same ones the stock
+  navigation sends).
 
-`playnav.conf` поруч із плагіном (необов'язково): `target=both|cluster|hud|6wa`, `stale_s=60` (0 = ніколи),
-`media=on|off` (медіасписок увімкнено при старті; за замовчуванням off), `sink=FILE` (тести: дописувати аргументи hudsend у файл замість запуску).
-Стан у `/dev/shmem/playnav/` (RAM): `stream`, `screen.txt`, `playnav.log`, `playnav.pid`, перемикачі `off` (підказки вимкнено) і `media` (медіасписок увімкнено); `hud` існує, поки підказка на проєкції (0.2.1: тахометр `apps/hudtach` у цей час поступається; ціль `cluster` його не ставить).
+`playnav.conf` next to the plugin (optional): `target=both|cluster|hud|6wa`, `stale_s=60` (0 = never),
+`media=on|off` (media list on at start; off by default), `sink=FILE` (tests: append the hudsend arguments to a
+file instead of running it).
+State in `/dev/shmem/playnav/` (RAM): `stream`, `screen.txt`, `playnav.log`, `playnav.pid`, the `off` (hints off)
+and `media` (media list on) switches; `hud` exists while a hint is on the HUD (0.2.1: the `apps/hudtach` tachometer
+gives way then; the `cluster` target does not set it).
 
-## Збірка і перевірка
+## Build and check
 
 ```bash
-apps/playnav/build.sh                  # демон + плагін + hudsend -> packages/PlayNav
-python3 tools/test.py PlayNav          # хост-тести: C-розбір і C-повідомлення проти nbte.iap2 / nbte.nav, демон наскрізь
-python3 tools/dev.py PlayNav           # збірка + гарячий деплой в емулятор + огляд екрана + тести
-python3 tools/carplay_drive.py --app   # поїздка без телефона: потік у stream -> перевірка на боці приборки (kombi-sim)
+apps/playnav/build.sh                  # daemon + plugin + hudsend -> packages/PlayNav
+python3 tools/test.py PlayNav          # host tests: C parse and C messages against nbte.iap2 / nbte.nav, daemon end-to-end
+python3 tools/dev.py PlayNav           # build + hot-deploy into the emulator + screen review + tests
+python3 tools/carplay_drive.py --app   # a phone-less drive: stream -> check on the cluster side (kombi-sim)
 ```
 
-Таблиці стрілок і профілів дисплеїв (`src/pn_arrows.h`) генеруються з `sdk/nbte/nav.py`:
-`cd framework && python3 -m nbte.nav c-header > ../apps/playnav/src/pn_arrows.h` (тест звіряє).
+The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk/nbte/nav.py`:
+`cd framework && python3 -m nbte.nav c-header > ../apps/playnav/src/pn_arrows.h` (a test verifies this).
 
-## Відкриті питання
+## Open questions
 
-- Гачок на потік iAP2 у голові (T12.4): не зроблено (див. «Чого бракує» вище).
-- Коли веде штатна навігація BMW, вона має перемагати; як це визначити — ще не з'ясовано.
-- `stale_s=60` і поріг «route guidance» (5 с) — припущення, підібрати на авто.
-- Текст відстані йде лише ASCII (цифри телефона); інші символи стають `?`.
+- The hook for the iAP2 stream on the head unit (T12.4): not done (see "What's missing" above).
+- When the stock BMW navigation is guiding, it must win; how to detect that is not yet worked out.
+- `stale_s=60` and the "route guidance" threshold (5 s) are guesses, to be tuned on a car.
+- The distance text is ASCII only (the phone's digits); other characters become `?`.
 
-## На авто: перший крок (лише читання)
+## On a car: the first step (read only)
 
-На авто CarPlay стоїть окремо від прошивки (в образі емулятора 007_030 його немає), тож гачок пишеться під те,
-що знайдемо на блоці. Спершу один прохід лише з читанням, 5-10 хвилин:
+On a car CarPlay sits separately from the firmware (the 007_030 emulator image does not have it), so the hook is
+written for whatever is found on the unit. First a single read-only pass, 5-10 minutes:
 
 ```bash
-asset-tool/.venv/bin/python apps/playnav/tools/car_probe.py             # запалювання, телефон не підключений
-asset-tool/.venv/bin/python apps/playnav/tools/car_probe.py --session   # CarPlay на екрані, маршрут в Apple Maps
+asset-tool/.venv/bin/python apps/playnav/tools/car_probe.py             # ignition on, phone not connected
+asset-tool/.venv/bin/python apps/playnav/tools/car_probe.py --session   # CarPlay on screen, a route in Apple Maps
 ```
 
-Нічого не монтує і не пише: команди-листинги плюс копії бінарників процесу iAP2 і його бібліотек у
-`work/car/carplay-*/` (звіт `report.txt`). З цього видно, який процес говорить з телефоном, звідки його запускають
-і чи можна поставити перед ним обгортку без запису у флеш (зв'язка менеджера шляхів у RAM, зникає після
-перезавантаження).
-
+It mounts and writes nothing: listing commands plus copies of the iAP2 process binaries and its libraries into
+`work/car/carplay-*/` (the report is `report.txt`). From this one can see which process talks to the phone, where
+it is started from, and whether a wrapper can be placed in front of it without writing to flash (a path-manager
+link in RAM, gone after a reboot).
