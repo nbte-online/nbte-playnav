@@ -50,7 +50,7 @@ English version: [README.md](README.md).
 ```
 iPhone --iAP2 route guidance--> процес iAP2 голови + libpnhook.so (гачок) --> /dev/shmem/playnav/stream
    --> playnav-qnx: розбір (pn_iap2.c) --> підказка (стрілка, відстань, одиниця)
-   --> hudsend (apps/hudsend): повідомлення HUDTerminal (pn_nav.c) --> приборка 6WB / HUD малюють самі
+   --> hudsend (sdk/native/hudsend): повідомлення HUDTerminal (pn_nav.c) --> приборка 6WB / HUD малюють самі
 ```
 
 - `playnav-qnx` — демон. Плагін запускає його під час завантаження HMI, тож підказки працюють і без відкритого

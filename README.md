@@ -52,7 +52,7 @@ a real session (T12.1). Details and sources — `docs/carplay-nav.md`.
 ```
 iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) --> /dev/shmem/playnav/stream
    --> playnav-qnx: parse (pn_iap2.c) --> hint (arrow, distance, unit)
-   --> hudsend (apps/hudsend): HUDTerminal messages (pn_nav.c) --> the 6WB cluster / HUD draw it themselves
+   --> hudsend (sdk/native/hudsend): HUDTerminal messages (pn_nav.c) --> the 6WB cluster / HUD draw it themselves
 ```
 
 - `playnav-qnx` — a daemon. The plugin starts it as the HMI loads, so hints work without the screen open. It reads

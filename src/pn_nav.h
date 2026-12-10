@@ -1,4 +1,4 @@
-/* pn_nav.h - a nav hint as HUDTerminal messages for apps/hudsend ("INST:FKT:HEX" arguments), and the screen text.
+/* pn_nav.h - a nav hint as HUDTerminal messages for sdk/native/hudsend ("INST:FKT:HEX" arguments), and the screen text.
  *
  * The C twin of sdk/nbte/nav.py show_messages / hide_messages; the tables come from it (pn_arrows.h) and a
  * host test compares the arguments byte for byte. Distance and unit are the phone's UTF-8 in the display's
