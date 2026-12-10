@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build PlayNav: the QNX daemon (playnav-qnx), the iAP2 hook for mm-ipod (libpnhook.so), the HMI screen plugin
-# (libPlayNav.so -> PlayNav), stage the plugin folder with hudsend (apps/hudsend) for the installer.
+# (libPlayNav.so -> PlayNav), stage the plugin folder with hudsend (sdk/native/hudsend) for the installer.
 # Host builds for tests: build/playnav-host, build/core_host, build/hook_host.
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -2,7 +2,7 @@
  *
  * iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (pn_hook.c, see below) -->
  * the file <state>/stream (phone-to-accessory bytes, appended) --> this daemon: decode (pn_iap2.c), and for every
- * new hint run hudsend (apps/hudsend) with the HUDTerminal messages (pn_nav.c). The display firmware draws the
+ * new hint run hudsend (sdk/native/hudsend) with the HUDTerminal messages (pn_nav.c). The display firmware draws the
  * arrow and the distance itself, the same way it does for the stock navigation.
  * With media=on the track the phone plays goes to the cluster's media list the same way (pn_list.c, KIList): the
  * title with its neighbours in the play queue once they were played, else title and artist. For that hudsend

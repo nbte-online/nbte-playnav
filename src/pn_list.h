@@ -1,4 +1,4 @@
-/* pn_list.h - the track a phone plays as the instrument cluster's media list: KIList messages for apps/hudsend
+/* pn_list.h - the track a phone plays as the instrument cluster's media list: KIList messages for sdk/native/hudsend
  * in host mode ("INST:FKT:OP:HEX" arguments after "-H ca@102").
  *
  * The C twin of sdk/nbte/kilist.py track_messages; a host test compares the arguments byte for byte.
