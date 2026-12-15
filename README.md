@@ -1,5 +1,9 @@
 # PlayNav — CarPlay turn-by-turn arrows on the cluster and head-up display ("CarPlay Hints")
 
+![The CarPlay Hints screen](screenshot.png)
+![The sample arrow on the head-up display](hud-frame.png)
+![Position on the HUD](position.png)
+
 Status: **in development. Not verified on a car.** The whole chain is written (0.5.0): the hook in the iAP2
 process, parsing, the hints on the cluster and the HUD with the displays found by themselves, priority over the
 tachometer. The hook is checked by host tests (the test plays the driver and the phone) and loads on the emulated
