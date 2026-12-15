@@ -1,6 +1,6 @@
 # PlayNav — CarPlay turn-by-turn arrows on the cluster and head-up display ("CarPlay Hints")
 
-Status: **in development. Not verified on a car.** The whole chain is written (0.4.0): the hook in the iAP2
+Status: **in development. Not verified on a car.** The whole chain is written (0.5.0): the hook in the iAP2
 process, parsing, the hints on the cluster and the HUD with the displays found by themselves, priority over the
 tachometer. The hook is checked by host tests (the test plays the driver and the phone) and loads on the emulated
 head unit; the rest is checked in the emulator on a synthetic stream. It has not met a real `mm-ipod` or a real
@@ -26,8 +26,10 @@ The stock head unit does not ask the iPhone for route data, so the phone does no
   synchronisation and `NowPlayingUpdate` are copied to the stream and passed on unchanged;
 - if the phone rejects the changed identification (0x1D03), the hook changes nothing more until the process ends.
 
-Switching it on is the owner's separate decision, off by default: `hook=on` in `playnav.conf` or
-`playnav-qnx hook-on` (`hook-off`, `hook-status`). The daemon copies `mm-ipod` to `/dev/shmem/playnav/hook/`, puts
+Since 0.5.3 the hook follows the Hints button (`hook=auto`, the default): hints on put it in, hints off take it
+out; there is no separate button any more. `hook=off` in `playnav.conf` leaves it alone; by hand:
+`playnav-qnx hook-on` (`hook-off`, `hook-status`). On a car (6WA, 2026-12-10, 0.5.2) the hook brought CarPlay route
+hints onto the cluster and HUD. The daemon copies `mm-ipod` to `/dev/shmem/playnav/hook/`, puts
 a wrapper script next to it (`LD_PRELOAD` + run the copy) and sets a path manager link (`ln -sP`) on
 `/opt/conn/bin/carplay/mm-ipod`. All of it is in RAM: nothing is written to flash, and the link is gone after a
 restart of the head unit. It applies from `mm-ipod`'s next start (the next CarPlay connection). If CarPlay does
@@ -67,10 +69,19 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
   it to the end once more under a file lock, so a packet appended meanwhile is not lost; on the head unit
   (`/dev/shmem` has no file locks) it never empties the file, the hook starts it over past 1 MB.
 - Lanes: LaneGuidanceInformation (0x5204) sets are kept by index and the row the phone shows now is on the
-  screen (`.` not good, `o` good, `*` preferred). With `lanes=on` it also goes to the 6WB lane strip (handles
-  0x23/0x24) as small arrows; off by default, because the strip's size is not confirmed on a car.
+  screen (`.` not good, `o` good, `*` preferred). With `lanes=on` it also goes to the 6WB lane cells (handles
+  0x23/0x24) under the arrow, on the cluster and (target `both`/`hud`) on the HUD; off by default, because the
+  cells' sizes come from another car's measurements, not from ours (0.5.0):
+  - filled arrows only, since the 6WB draws no outlines: lanes to take white, the others grey (at night the
+    cluster makes them orange and dark red itself); up to 8 lanes, centred;
+  - cluster: 283 x 40 cell, arrows 20 x 32 from y 4 (a slanted edge at y 0 loses its top rows). The new row goes
+    into the hidden cell, that cell is shown, and only then the old one is hidden: no blink, no dimming;
+  - HUD: one 184 x 17 cell drawn at y 74-88 (its coordinates go on below the picture). It is shown once and then
+    only emptied and redrawn: switching a HUD lane cell on or off during the BMW navigation's speed-camera warning
+    takes the warning away;
+  - the turn picture's neighbours 0x21/0x22 (side masks) are never shown.
 - `libPlayNav.so` (file `PlayNav`) — the screen in the Media/Radio menu: status, the current hint, the track,
-  counters, and the "Hints on / off" and "Media list on / off" buttons. Before the first bytes from the phone it
+  counters, and two buttons that carry their state: "Hints: on" and "Track on cluster: off" (0.5.3). Before the first bytes from the phone it
   says "Phone: no data, hook off" when the hook is not on.
 - Media list (0.2.0, off by default): the daemon reads NowPlayingUpdate from the same stream and keeps the cluster
   list (KIList, FBlock 0xCA) in step with the track: it shows neighbouring tracks once they have played, otherwise
@@ -78,19 +89,26 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
 - A hint is never guessed: without a maneuver type or distance text from the phone, nothing is shown.
 - Nothing is written to the car except the HUDTerminal messages to the cluster/HUD (the same ones the stock
   navigation sends).
+- Transmission type (0.5.0): `hudsend` sends with type 0, as every BMW 6WB so far takes; a cluster that refuses
+  with code 41 "not available" (MINI F5x/F60) gets the same message again with type 4, and everything after it.
+  PlayNav notes that at the probe (`playnav.log`: "the display takes transmission type 4 only") and passes `-x 4`
+  from then on.
 
 `playnav.conf` next to the plugin (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),
 `grace_s=8`, `wait_s=3`, `lanes=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
-`/proc/<pid>/exefile`), `media=on|off` (media list on at start; off by default), `hook=on|off` (the iAP2 hook;
-off by default), `sink=FILE` (tests: append the hudsend arguments to a
+`/proc/<pid>/exefile`), `media=on|off` (media list on at start; off by default), `hook=auto|off` (the iAP2 hook;
+auto = follows the Hints switch, the default; `on` is read as auto), `sink=FILE` (tests: append the hudsend arguments to a
 file instead of running it; `target=auto` then still asks a fake `hudsend` next to the plugin, without one it
 means `both`).
 State in `/dev/shmem/playnav/` (RAM): `stream`, `screen.txt`, `playnav.log`, `hook.log` (the hook's log), `hook/`
 (the wrapper and the copy of `mm-ipod`), `playnav.pid`, the `off` (hints off)
 and `media` (media list on) switches, `yield` (exists = the BMW navigation guides: PlayNav stays out; whatever knows
 that state creates it); `hud` exists while a hint is on the HUD (0.2.1: the `apps/hudtach` tachometer
-gives way then; the `cluster` and `6wa` targets do not set it); `displays` holds the target `auto` found.
+gives way then; the `cluster` and `6wa` targets do not set it; 0.6.0: it holds `share` while our own digits are off,
+the tachometer keeps a thin rpm strip at the top of the 6WB HUD picture, and the arrow, roundabout and camera are drawn
+smaller below it; before the first hint PlayNav waits up to 2 s for the tachometer's `/dev/shmem/hudtach/yielded`
+instead of a fixed pause); `displays` holds the target `auto` found.
 
 ### Which displays: `target=auto`
 
@@ -114,6 +132,23 @@ In the emulator the 6WB answers 0x1F with 221 x 158 (as on a car, F10) and insta
 On some cars instance 2 is hosted by the 6WB itself, so an answer there does not prove HUD hardware: hints to a
 missing HUD go nowhere and cost nothing.
 
+## The main-menu tile "CarPlay route" (0.7.0)
+
+A pad of the main menu (Options > Contents of main menu > "CarPlay route", `LT_Table_ID6L_Not_Pad`): the next
+maneuver as a large white arrow (roundabout, speed camera, or a grey arrow with "No route") and one line
+"150 m  Main St" under it, at most 20 characters, in Latin-1 (a letter the HMI font lacks becomes `?`). A touch
+opens the PlayNav screen. Deck > Widget tile = Navigation puts it in the Navigation tile instead of ConnectedDrive
+(`docs/connecteddrive-weather.md` 18.13).
+
+How: `playnav-qnx` writes `/dev/shmem/playnav/tile.txt` ("<picture>\n<text>\n", `pn_tile` in `src/pn_nav.c`)
+whenever the hint changes; the plugin reads it every 2 s, also with its screen closed, and fills the pad. Pictures
+and the pad's name are in `PlayNav_ALL_Images.zip` / `PlayNav_ALL_Texts.zip`, built by `res/make_db.py` from the
+arrow polygons of `nbte.nav` (the cluster's own drawing). Emulator check: `apps/playnav/tools/tile_review.py bring`,
+then `pictures`.
+
+This is not the CarPlay map itself (T55): that needs the phone's video surface placed in the tile, see
+`docs/roadmap.md` T55.
+
 ## Build and check
 
 ```bash
@@ -130,12 +165,16 @@ The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk
 
 - The hook for the iAP2 stream on the head unit (T12.4): written, not verified on a car (see above). The first
   run: `hook-on` by hand, then read `/dev/shmem/playnav/hook.log`.
-- When the stock BMW navigation is guiding, it must win: PlayNav obeys the `yield` file, but what creates it on a car (a
-  detector of the BMW navigation state) is not worked out yet.
+- When the stock BMW navigation is guiding, it must win: PlayNav obeys the `yield` file, but nothing creates it on a
+  car yet. Known signs of the stock navigation (a distance-bar value ending in 00, `c07 00 26 00 17 02` to the HUD,
+  a burst of another client's picture calls) were seen from inside the HMI process; whether a separate DSI client
+  sees them is the first thing to check: `sleep 600 | hudsend -v -s 0,2` left idle during a BMW route traces every event it
+  gets.
 - `stale_s=60`, `grace_s=8`, `wait_s=3` and the "route guidance" threshold (5 s) are guesses, to be tuned on a car.
 - The route state and lane parameter numbers (route state 1, lane index 16, lanes showing 18; 0x5204: index 1,
   LaneInformation 2 with position 0, status 1, angles 2, highlight 3) are second-hand, like the rest.
-- The 6WB lane strip's size and whether `/proc/<pid>/exefile` names mm-ipod on the head unit: to check on a car.
+- The lane cells on our car (size, HUD offset, no dimming with the new order) and whether `/proc/<pid>/exefile`
+  names mm-ipod on the head unit: to check on a car. Then `lanes=on` can become the default.
 - `target=auto` on a car: whether a car without a HUD answers on instance 2, and whether the cluster refuses
   ImageGetSize before the BMW navigation has set up its handles (then it is asked again every `detect_s`).
 - The distance text goes in the display's encoding (ISO-8859-15 on the 6WB: characters it lacks become `?`).

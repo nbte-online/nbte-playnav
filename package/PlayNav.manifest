@@ -8,6 +8,8 @@
     <dependencies><pluginAppConnector>
       <type>Etch</type><id>417</id><asyncCallbacks>yes</asyncCallbacks>
     </pluginAppConnector></dependencies>
-    <parameters><DescFile>{pluginDir}/PlayNav.xml</DescFile></parameters>
+    <parameters><DescFile>{pluginDir}/PlayNav.xml</DescFile>
+      <TextDBFile>{pluginDir}/PlayNav_ALL_Texts.zip</TextDBFile>
+      <ImageDBFile>{pluginDir}/PlayNav_ALL_Images.zip</ImageDBFile></parameters>
   </config>
 </plugin>

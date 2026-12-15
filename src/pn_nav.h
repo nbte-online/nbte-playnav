@@ -3,27 +3,39 @@
  * The C twin of sdk/nbte/nav.py show_messages / hide_messages; the tables come from it (pn_arrows.h) and a
  * host test compares the arguments byte for byte. Distance and unit are the phone's UTF-8 in the display's
  * encoding (ISO-8859-15 on the 6WB, '?' where it has no letter; UTF-16BE on the 6WA), as nav.py sends them.
- * Also the lane row (PlayNav 0.3, not in nav.py): small arrows in the 6WB lane strip. Pure: no I/O.
+ * Also the lane row (PlayNav 0.3, not in nav.py): small arrows in the 6WB lane cells of cluster and HUD. Pure: no I/O.
  */
 #ifndef PN_NAV_H
 #define PN_NAV_H
 
 #include "pn_iap2.h"
 #include "pn_list.h"
+#include "pn_layout.h"
 
 #define PN_ARG_BYTES 300           /* longest: a 32-character UTF-16 text with surrogates, 133 data bytes */
-#define PN_MAX_ARGS  40
+#define PN_MAX_ARGS  160         /* the digits add a polygon per segment, the roundabout twelve ring quads */
 #define PN_SCREEN_BYTES 512
+
 
 /* Fills out with the arguments; returns their count, or -1 for an unknown target.
  * text_only: just the distance and unit texts, for a hint whose arrow is on the display already. */
+/* Rows at the top of the 6WB HUD picture kept by the HUD tachometer (its thin rpm strip in the twin picture) while
+ * a hint shows: 0 = the whole picture is ours. With rows kept and our digits off, the arrow is drawn smaller and lower
+ * in the plane, and the twin picture (the strip) is left alone. */
+extern int pn_hud_top;
 int pn_show_args(const char *target, const struct pn_hint *hint, int text_only, char out[][PN_ARG_BYTES]);
 int pn_hide_args(const char *target, char out[][PN_ARG_BYTES]);
 
-/* The lane row in the 6WB lane strip (handles 0x23/0x24) of the target's cluster, or its hide (lanes 0).
- * Returns the argument count: 0 when the target has no 6WB cluster (hud, 6wa), -1 for an unknown target.
- * Unconfirmed on a car: the strip's size is not known, so the arrows are drawn small from its top left corner. */
-int pn_lane_args(const char *target, const struct pn_lane_set *lanes, char out[][PN_ARG_BYTES]);
+/* The lane row in the 6WB lane cells (handles 0x23/0x24) of the target's cluster and HUD, or its hide (lanes 0).
+ * cells: what is on the displays now (all 0 at start); updated to what the arguments leave there, so keep the old
+ * value when they are not taken. Returns the argument count: 0 when the target has neither (6wa), -1 for an unknown
+ * target. The cells' sizes and the HUD's y offset are measurements from another car, not from ours yet. */
+struct pn_lane_cells {
+    unsigned cluster;              /* the cluster's lane cell shown now (0x23 or 0x24), 0 none */
+    int hud;                       /* the HUD's lane cell (0x24) is shown */
+};
+int pn_lane_args(const char *target, const struct pn_lane_set *lanes, struct pn_lane_cells *cells,
+                 char out[][PN_ARG_BYTES]);
 
 const char *pn_arrow_text(int arrow);              /* "slight left" */
 
@@ -44,7 +56,14 @@ struct pn_view {
     const struct pn_lane_set *lanes;   /* the lane row now, or 0 */
     const char *note;              /* why the hint is held or hidden ("rerouting", "BMW nav"), or "" */
     int hook;                      /* the iAP2 hook: 1 on, 0 off, -1 not known */
+    int reconnect;                 /* the hook went in after the iAP2 process started: reconnect the phone */
 };
+
+/* The main-menu tile (PlayNav 0.7): two lines, "<picture>\n<text>\n". picture: an arrow name of pn_arrows.h,
+ * "roundabout", "camera" or "none" (no hint); text: "<distance> <unit> <road>" in Latin-1 for the HMI pad (a
+ * character it has no letter for becomes '?'), at most PN_TILE_ROOM characters, or "No route" without a hint. */
+#define PN_TILE_ROOM 20
+void pn_tile(const struct pn_hint *hint, char *out, size_t capacity);
 
 /* The seven lines the PlayNav screen shows, each at most 33 characters (the width of a screen row). */
 void pn_screen(const struct pn_view *view, char *out, size_t capacity);

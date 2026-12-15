@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.5.0",
+  "sha256": "ca007ba9a19dc5801ee2274af8c67c5f19e75e9c57d422d9dfbd0c65647247e7",
+  "bytes": 111551,
+  "files": 8,
+  "released": "2026-12-10",
+  "notes": [
+    "Lanes visible on the cluster (filled, white/grey) and on the HUD",
+    "Transmission type 4 fallback for MINI clusters"
+  ],
+  "requires": []
+}

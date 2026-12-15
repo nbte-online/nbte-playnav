@@ -7,10 +7,16 @@
 // screen is in use, and otherwise only looks for a review request every 2 s (nbte_dev.hpp).
 //
 // ids shared with PlayNav.xml:
-//   hmiState 300  main: summary line (raDataModel 71), buttons Hints on / off (raAction 41), Media list on / off
-//                 (raAction 42), Status (hmiAction 14 -> 320), How it works (hmiAction 13 -> 310), version label
-//                 (raDataModel 78)
+//   hmiState 300  main: summary line (raDataModel 71), buttons Hints (raAction 41) and Track on cluster (raAction 42)
+//                 labelled with their state from screen.txt (raDataModel 79, 80: "Hints: on"; the iAP2 hook
+//                 follows Hints), Status (hmiAction 14 -> 320), How it works (hmiAction 13 -> 310), version
+//                 label (raDataModel 78)
 //   hmiState 320  status: the other lines (raDataModel 72..77)
+//   hmiState 330  Position on the HUD (hmiAction 15 from the main screen): note (raDataModel 127), sliders 331..336
+//                 (gauge press 101+2i, turn 102+2i, raGaugeModel 121+i): arrow x, y, size, digits x, y, size; own
+//                 digits on / off (raAction 113, label raDataModel 128), back to the default place (raAction 114).
+//                 Kept in /var/opt/playnav/layout.conf (an update keeps it); while the screen is open the state file
+//                 "preview" asks the daemon for a sample hint, so the HUD shows where it goes.
 //   hmiState 310  explanation (static labels)
 //   focusEvent 60 shows hmiState 300 (the dev hook: state file "open")
 // Log: /dev/shmem/playnav-app.log
@@ -18,19 +24,31 @@
 #include "bmw_pluginapp.hpp"
 #include "nbte_apps.hpp"
 #include "nbte_dev.hpp"
+#include "nbte_pad.hpp"
+#include "pn_layout.h"
 
-#define PN_APP_VERSION "0.4.0"
+#define PN_APP_VERSION "0.7.0"
 
 namespace {
 
-const unsigned kMainState = 300;
+const unsigned kMainState = 300, kInfoState = 310, kStatusState = 320, kPositionState = 330;
+const unsigned kSliderAction0 = 101, kSliderModel0 = 121, kSliderCount = 6;
+const unsigned kActDigits = 113, kActReset = 114, kNoteModel = 127, kDigitsModel = 128;
+const char* const kLayoutDir = "/var/opt/playnav";
+const char* const kLayoutPath = "/var/opt/playnav/layout.conf";
+const long kPreviewS = 60;                       // the sample hint stays this long after the last touch
 const unsigned kActToggle = 41, kActMedia = 42;
 const unsigned kLineModel0 = 71, kLineCount = 7, kVersionModel = 78;
+const unsigned kButtonModel0 = 79, kButtonCount = 2;   // screen.txt lines 8..9: "Hints: on" etc. on the buttons (T41)
 const char* const kStateDir = "/dev/shmem/playnav";
 const char* const kLogPath = "/dev/shmem/playnav-app.log";
 const unsigned kOpenScreenEvent = 60;            // <focusEvent> whose target is kMainState
 const unsigned kPollMs = 250;
 const unsigned kIdlePollMs = 2000;               // screen not in use: only the review request is looked at
+// The "Route" main-menu tile (pad 350): ids shared with PlayNav.xml and res/make_db.py (PICTURES, same order)
+const unsigned kPadModel = 344, kTileImage0 = 58010;
+const char* const kTilePictures[] = {"straight", "slight_right", "right", "slight_left", "left", "uturn",
+                                     "roundabout", "camera", "none"};
 const unsigned kMaxPolls = 4 * 3600 * 4;         // keep refreshing for 4 hours after the screen was last focused
 
 bmw::PluginApp* g_app;
@@ -41,6 +59,7 @@ char g_dir[200];                                // the plugin folder: daemon, hu
 bool g_polling;
 unsigned g_polls = kMaxPolls;                    // idle until the screen is focused
 char g_shown[1024];
+char g_tileShown[96];                            // the tile.txt last put on the pad
 
 void alog(const char* fmt, ...) {
     char line[400];
@@ -80,6 +99,15 @@ void showLines(bmw::PluginApp* app, const char* text) {
         if (*p == '\n') p++;
         line[j] = 0;
         app->updateModel(kLineModel0 + i, j ? line : " ");
+    }
+    for (unsigned i = 0; i < kButtonCount && *p; i++) {   // older daemons write no labels: the XML text stays
+        char line[64];
+        size_t j = 0;
+        while (*p && *p != '\n' && j + 1 < sizeof line) line[j++] = *p++;
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+        line[j] = 0;
+        if (j) app->updateModel(kButtonModel0 + i, line);
     }
 }
 
@@ -128,10 +156,38 @@ void openOnRequest(bmw::PluginApp* app) {
     app->triggerEvent(kOpenScreenEvent);
 }
 
+// tile.txt of the daemon is "<picture>\n<text>\n"; an unknown picture name shows the "none" arrow
+void showTile(bmw::PluginApp* app, const char* tile) {
+    if (!strcmp(tile, g_tileShown)) return;
+    snprintf(g_tileShown, sizeof g_tileShown, "%s", tile);
+    const unsigned count = sizeof kTilePictures / sizeof kTilePictures[0];
+    const char* newline = strchr(tile, '\n');
+    size_t nameLength = newline ? (size_t)(newline - tile) : strlen(tile);
+    unsigned picture = count - 1;
+    for (unsigned i = 0; i < count; i++)
+        if (strlen(kTilePictures[i]) == nameLength && !strncmp(kTilePictures[i], tile, nameLength)) picture = i;
+    if (picture == count - 1) {                  // no route: an empty card, like the stock navigation card
+        nbte::PadRow().image(0).text(" ").flag(false).text(" ").show(app, kPadModel);
+        return;
+    }
+    char line[64];
+    snprintf(line, sizeof line, "%s", newline ? newline + 1 : " ");
+    char* end = strchr(line, '\n');
+    if (end) *end = 0;
+    nbte::PadRow().image(kTileImage0 + picture).text(" ").flag(true).text(line).show(app, kPadModel);
+}
+
+void pollTile(bmw::PluginApp* app) {
+    char path[128], tile[96];
+    statePath(path, sizeof path, "tile.txt");
+    if (readText(path, tile, sizeof tile) > 0) showTile(app, tile);
+}
+
 void pollRun(void*) {
     bmw::PluginApp* app = g_live;
     if (!app) { g_polling = false; return; }
     openOnRequest(app);
+    pollTile(app);                               // the tile is on the home screen: kept fresh also when idle
     bool inUse = g_polls < kMaxPolls;
     if (inUse) { showStatus(app); ++g_polls; }
     app->post(reinterpret_cast<bmw::Runnable*>(&g_poll), inUse ? kPollMs : kIdlePollMs);
@@ -193,6 +249,131 @@ void ensureServer() {
     spawnServer();
 }
 
+// ---- Position on the HUD ----------------------------------------------------------------------------------------
+// Slider i -> a field of the layout; the slider runs 0..hi-lo. "up/down" sliders are turned round: right = up.
+// step = the raGaugeModel increment in PlayNav.xml (121..126): keep the two in step.
+struct Slider { int pn_layout::*field; int lo, hi; bool up; int step; };
+const Slider kSliders[kSliderCount] = {
+    {&pn_layout::arrow_x, -40, 40, false, 2}, {&pn_layout::arrow_y, -40, 40, true, 2},
+    {&pn_layout::arrow_size, 60, 140, false, 5}, {&pn_layout::digits_x, 0, 120, false, 2},
+    {&pn_layout::digits_y, 0, 90, true, 2}, {&pn_layout::digits_size, 8, 40, false, 1}};
+int sliderOf(unsigned i, int v) { const Slider& s = kSliders[i]; return s.up ? s.hi - v : v - s.lo; }
+int valueOf(unsigned i, int slider) {
+    const Slider& s = kSliders[i];
+    if (slider < 0) slider = 0;
+    if (slider > s.hi - s.lo) slider = s.hi - s.lo;
+    return s.up ? s.hi - slider : s.lo + slider;
+}
+
+struct pn_layout g_layout;
+unsigned g_sliderLogs;                           // the first values only: the log stays small
+
+void readLayout() {
+    char text[256];
+    if (readText(kLayoutPath, text, sizeof text) < 0) text[0] = 0;
+    pn_layout_parse(&g_layout, text);
+}
+
+bool saveLayout() {                               // whole file through a temp name: never half written
+    char text[256], tmp[96];
+    int n = pn_layout_format(&g_layout, text, sizeof text);
+    if (n < 0) return false;
+    mkdir(kLayoutDir, 0775);
+    snprintf(tmp, sizeof tmp, "%s.tmp", kLayoutPath);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    if (fd < 0) { alog("layout: cannot write %s, errno %d", tmp, qm_errno); return false; }
+    bool ok = write(fd, text, (size_t)n) == n;
+    close(fd);
+    if (!ok || rename(tmp, kLayoutPath) != 0) { alog("layout: save failed, errno %d", qm_errno); unlink(tmp); return false; }
+    return true;
+}
+
+void setPreview(long until) {                     // 0: off
+    char path[128], text[32];
+    statePath(path, sizeof path, "preview");
+    if (!until) { unlink(path); return; }
+    mkdir(kStateDir, 0777);
+    int n = snprintf(text, sizeof text, "%ld\n", until);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) { write(fd, text, (size_t)n); close(fd); }
+}
+
+void showPosition(bmw::PluginApp* app, bool saved) {
+    char note[96];
+    if (!saved) snprintf(note, sizeof note, "Could not save the position");
+    else snprintf(note, sizeof note, "Arrow %+d %+d %d%%  Digits %s", g_layout.arrow_x, -g_layout.arrow_y,
+                  g_layout.arrow_size, g_layout.digits ? "own" : "display's");
+    app->updateModel(kNoteModel, note);
+    app->updateModel(kDigitsModel, g_layout.digits ? "Own digits: on" : "Own digits: off");
+}
+
+void showSliders(bmw::PluginApp* app) {
+    for (unsigned i = 0; i < kSliderCount; i++)
+        app->updateModel(kSliderModel0 + i, sliderOf(i, g_layout.*kSliders[i].field));
+}
+
+void layoutChanged() {
+    bool saved = saveLayout();
+    showPosition(g_live, saved);
+    setPreview((long)time(0) + kPreviewS);
+    ensureServer();
+}
+
+// While the gauge turns, its changeAction value is the old one plus or minus 1 (40 -> 42 arrives as 41, 40 -> 45 as 41):
+// only the press that ends the edit gives the gauge's real value. A turn is taken as whole steps from where the
+// slider was, so the HUD preview and layout.conf follow the knob and never get the in-between values.
+int turnedTo(int from, int reported, int step) {
+    int d = reported - from;
+    if (!d || step <= 1) return reported;
+    int k = ((d < 0 ? -d : d) + step - 1) / step;
+    return from + (d < 0 ? -k : k) * step;
+}
+
+void onSliderValue(unsigned i, const bmw::Parcel& args, bool press) {
+    int reported = 0;
+    if (!g_live || !args.readInt32(reported)) return;
+    int slider = press ? reported : turnedTo(sliderOf(i, g_layout.*kSliders[i].field), reported, kSliders[i].step);
+    int value = valueOf(i, slider);
+    if (g_sliderLogs < 40) { g_sliderLogs++; alog("slider %u %s %d -> %d", i, press ? "press" : "turn", reported, slider); }
+    setPreview((long)time(0) + kPreviewS);
+    if (g_layout.*kSliders[i].field == value) return;
+    g_layout.*kSliders[i].field = value;
+    layoutChanged();
+}
+template <unsigned I, bool Press> bool onSlider(void*, const bmw::Parcel& args) {
+    onSliderValue(I, args, Press);
+    return true;
+}
+
+bool onDigits(void*, const bmw::Parcel&) {
+    if (!g_live) return true;
+    g_layout.digits = !g_layout.digits;
+    alog("layout: own digits %s", g_layout.digits ? "on" : "off");
+    layoutChanged();
+    return true;
+}
+
+bool onReset(void*, const bmw::Parcel&) {
+    if (!g_live) return true;
+    pn_layout_defaults(&g_layout);
+    alog("layout: back to the default place");
+    showSliders(g_live);
+    layoutChanged();
+    return true;
+}
+
+bool onPositionFocus(void*, const bmw::Parcel&) {
+    if (!g_live) return true;
+    ensureServer();
+    readLayout();
+    showSliders(g_live);
+    showPosition(g_live, true);
+    setPreview((long)time(0) + kPreviewS);
+    return true;
+}
+
+bool onOtherFocus(void*, const bmw::Parcel&) { setPreview(0); return true; }
+
 // ---- handlers -----------------------------------------------------------------------------------------------
 // The daemon looks for its switch files in the state folder five times a second.
 // Removes the file or, when there was none, creates it; true when it exists afterwards.
@@ -221,6 +402,7 @@ bool onMedia(void*, const bmw::Parcel&) {
     return true;
 }
 bool onMainFocus(void*, const bmw::Parcel&) {
+    setPreview(0);                               // back from Position on the HUD: the sample hint goes
     if (g_live) { ensureServer(); g_shown[0] = 0; showStatus(g_live); startPolling(g_live); }
     return true;
 }
@@ -240,10 +422,29 @@ bool appOnInit(bmw::PluginApp* self) {
     f.object = self;
     f.stub = &onMainFocus;
     self->addHandler(kMainState, bmw::kHandlerFocus, f);
+    f.stub = &onPositionFocus;
+    self->addHandler(kPositionState, bmw::kHandlerFocus, f);
+    f.stub = &onOtherFocus;
+    self->addHandler(kInfoState, bmw::kHandlerFocus, f);
+    self->addHandler(kStatusState, bmw::kHandlerFocus, f);
+    static bool (*const presses[kSliderCount])(void*, const bmw::Parcel&) = {
+        &onSlider<0, true>, &onSlider<1, true>, &onSlider<2, true>, &onSlider<3, true>, &onSlider<4, true>,
+        &onSlider<5, true>};
+    static bool (*const turns[kSliderCount])(void*, const bmw::Parcel&) = {
+        &onSlider<0, false>, &onSlider<1, false>, &onSlider<2, false>, &onSlider<3, false>, &onSlider<4, false>,
+        &onSlider<5, false>};
+    for (unsigned i = 0; i < kSliderCount; i++) {
+        addAction(self, kSliderAction0 + 2 * i, presses[i]);       // press: the real value
+        addAction(self, kSliderAction0 + 2 * i + 1, turns[i]);     // turn: only 1 past the old value
+    }
+    addAction(self, kActDigits, &onDigits);
+    addAction(self, kActReset, &onReset);
+    readLayout();
     bool ok = self->onInit();
     findServer();
     self->updateModel(kVersionModel, "PlayNav " PN_APP_VERSION);
     showLines(self, g_server[0] ? "Hints on cluster\n\n\n\n\nStarting...\n" : "playnav-qnx missing\n\n\n\n\n\n");
+    showTile(self, "none\nNo route\n");
     ensureServer();
     keepPolling(self);
     alog("onInit -> %d, server %s", (int)ok, g_server[0] ? g_server : "(missing)");
@@ -257,6 +458,7 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 
 void appOnFinalize(bmw::PluginApp* self) {
     alog("onFinalize");
+    setPreview(0);
     g_live = 0;
     self->onFinalize();
 }

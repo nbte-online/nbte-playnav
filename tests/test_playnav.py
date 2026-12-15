@@ -13,6 +13,8 @@
 
 Run: python3 tools/test.py PlayNav
 """
+import gzip
+import json
 import os
 import shutil
 import signal
@@ -34,7 +36,7 @@ from nbte import hudterm, iap2, kilist, nav                                     
 
 CFLAGS = ["-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror",
           "-I", os.path.join(APP, "vendor", "nbte", "c"), "-I", os.path.join(APP, "src")]
-CORE = ["src/pn_iap2.c", "src/pn_nav.c", "src/pn_list.c"]
+CORE = ["src/pn_iap2.c", "src/pn_nav.c", "src/pn_layout.c", "src/pn_list.c"]
 ARROW_TEXT = {"straight": "straight", "slight_right": "slight right", "right": "right", "slight_left": "slight left",
               "left": "left", "uturn": "U-turn"}
 ARROW_INDEX = {name: index for index, name in enumerate(nav.ARROWS)}
@@ -44,10 +46,13 @@ BIN = {}
 
 def setUpModule():
     BIN["dir"] = tempfile.mkdtemp(prefix="playnav-test-")
-    for name, sources in {"core": ["tests/core_host.c"] + CORE, "daemon": ["src/playnav.c"] + CORE}.items():
+    for name, sources in {"core": ["tests/core_host.c"] + CORE, "daemon": ["src/playnav.c", "src/pn_waze.c", "src/pn_screen.c"] + CORE}.items():
         BIN[name] = os.path.join(BIN["dir"], name)
         subprocess.run(["cc", *CFLAGS, *[os.path.join(APP, source) for source in sources], "-o", BIN[name]],
                        check=True)
+    BIN["waze"] = os.path.join(BIN["dir"], "waze")
+    subprocess.run(["cc", *CFLAGS, os.path.join(APP, "tests", "waze_host.c"), os.path.join(APP, "src", "pn_waze.c"),
+                    "-o", BIN["waze"]], check=True)
     BIN["hook"] = os.path.join(BIN["dir"], "hook")
     subprocess.run(["cc", *CFLAGS, "-DPN_HOOK_TEST", os.path.join(APP, "tests", "hook_host.c"),
                     os.path.join(APP, "src", "pn_hook.c"), "-o", BIN["hook"]], check=True)
@@ -83,6 +88,29 @@ def python_hints(stream, chunk):
     return lines
 
 
+class TileTest(unittest.TestCase):
+    """pn_tile: the main-menu tile's picture name and Latin-1 line (PlayNav 0.7.0)."""
+
+    def tile(self, *arguments):
+        return subprocess.run([BIN["core"], "tile", *arguments], check=True, stdout=subprocess.PIPE).stdout
+
+    def test_no_route(self):
+        self.assertEqual(self.tile(), b"none\nNo route\n")
+
+    def test_arrow_distance_road(self):
+        self.assertEqual(self.tile("2", "150", "m", "Main St"), b"right\n150 m  Main St\n")
+
+    def test_roundabout_and_camera(self):
+        self.assertTrue(self.tile("0@2", "300", "m", "").startswith(b"roundabout\n300 m\n"))
+        self.assertTrue(self.tile("camera", "1.2", "km", "").startswith(b"camera\n"))
+
+    def test_latin1_and_room(self):
+        line = self.tile("4", "1.2", "km", "Stra\u00dfe des 17. Juni \u0416").splitlines()[1]
+        self.assertEqual(line, "1.2 km  Stra\u00dfe des 1".encode("latin-1"))
+        self.assertLessEqual(len(self.tile("4", "1.2", "km", "\u0416" * 30).splitlines()[1]), 20)
+        self.assertIn(b"?", self.tile("4", "1", "km", "\u0416").splitlines()[1])
+
+
 class Decoder(unittest.TestCase):
     def test_same_hints_as_python_for_any_split(self):
         stream = iap2.demo_stream()
@@ -112,9 +140,23 @@ class Decoder(unittest.TestCase):
             expected = ARROW_TEXT[iap2.arrow_of(type_, angle)]
             self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected, (type_, angle))
 
+    def test_roundabout_exit_number_and_angle(self):
+        # (type, angle) -> what decode prints: RoundaboutExit1..19 are types 28..46; without an angle the arrow's
+        cases = [((28, 90), "right@1:90"), ((29, 0), "straight@2:0"), ((30, -90), "left@3:-90"),
+                 ((31, None), "straight@4:0"), ((46, -170), "U-turn@19:-170"), ((6, 45), "slight right"),
+                 ((27, 0), "straight")]
+        for sequence, ((type_, angle), expected) in enumerate(cases):
+            maneuver = [(1, bytes([0, 5])), (3, bytes([type_]))]
+            if angle is not None:
+                maneuver.append((11, s16(angle)))
+            route = [(11, b"90\0"), (12, bytes([2])), (13, bytes([0, 5]))]
+            stream = (iap2.link_packet(iap2.control_message(0x5202, maneuver), sequence)
+                      + iap2.link_packet(iap2.control_message(0x5201, route), sequence + 1))
+            self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected, (type_, angle))
 
-def route_update(index=None, state=1, distance="300", unit=2, lane_index=None, lanes_showing=None):
-    """RouteGuidanceUpdate; index None = an empty maneuver list."""
+
+def route_update(index=None, state=1, distance="300", unit=2, lane_index=None, lanes_showing=None, source=None):
+    """RouteGuidanceUpdate; index None = an empty maneuver list; source = (name, supports route guidance)."""
     parameters = [(iap2.ROUTE_STATE, bytes([state])),
                   (iap2.MANEUVER_LIST, b"" if index is None else index.to_bytes(2, "big")),
                   (iap2.DISTANCE_TO_MANEUVER_TEXT, distance.encode() + b"\0"),
@@ -123,6 +165,8 @@ def route_update(index=None, state=1, distance="300", unit=2, lane_index=None, l
         parameters.append((16, lane_index.to_bytes(2, "big")))
     if lanes_showing is not None:
         parameters.append((18, bytes([lanes_showing])))
+    if source is not None:
+        parameters += [(19, source[0].encode() + b"\0"), (20, bytes([source[1]]))]
     return iap2.control_message(iap2.ROUTE_GUIDANCE_UPDATE, parameters)
 
 
@@ -160,6 +204,13 @@ class Route(unittest.TestCase):
         stream = packets(maneuver_update(3, 2), route_update(3, 1)) + iap2.link_packet(b"", 0, control=iap2.SYN)
         self.assertEqual(core("route", len(stream), stdin=stream).strip(), "nothing -1 -")
 
+    def test_source_without_route_guidance(self):
+        self.assertEqual(self.route(route_update(None, 1, source=("Waze", 0))), "gap 1 source=Waze/1 -")
+        self.assertEqual(self.route(maneuver_update(3, 2), route_update(3, 1, source=("Maps", 1))),
+                         "hint 1 source=Maps/0 -")
+        stream = packets(route_update(None, 1, source=("Waze", 0))) + iap2.link_packet(b"", 0, control=iap2.SYN)
+        self.assertEqual(core("route", len(stream), stdin=stream).strip(), "nothing -1 -")
+
     def test_lanes_sorted_by_position_and_the_row_shown_now(self):
         lanes = lane_guidance(7, lane_information(2, 0, (90,)), lane_information(0, 2, (0, 45), 0),
                               lane_information(1, 1, (-30,)))
@@ -180,31 +231,62 @@ class Route(unittest.TestCase):
         self.assertEqual(self.route(sets[0], route_update(None, lane_index=0), *sets[1:]), "gap 1 1/x/")
 
 
-def lane_words(target, lanes):
-    """The lane strip arguments built here from the description in pn_nav.h: one small arrow per lane."""
-    if target in ("hud", "6wa"):
-        return ""
-    if not lanes:
-        return "0:204:002400"
-    words = ["0:220:0024", "0:219:002401"]
+def lane_row(inst, cell, lanes, width, top, w, h, pitch):
+    """One lane row as pn_nav.h describes it: the cell emptied, then a filled up arrow per lane, centred."""
+    words = ["%d:220:%04x" % (inst, cell)]
+    x0 = (width - (len(lanes) * pitch - (pitch - w))) // 2
+    head, half = h * 2 // 5, w // 5
+    shape = ((w // 2, 0), (w, head), (w // 2 + half, head), (w // 2 + half, h), (w // 2 - half, h),
+             (w // 2 - half, head), (0, head))
     for k, (status, direction) in enumerate(lanes):
         tilt = 1 if direction >= 20 else -1 if direction <= -20 else 0
-        points = b""
-        for x, y in ((6, 0), (12, 8), (8, 8), (8, 22), (4, 22), (4, 8), (0, 8)):
-            shift = int(tilt * (22 - y) / 4) if y < 22 else 0
-            points += s16(4 + k * 18 + x + shift) + s16(y)
-        words.append("0:21b:0024%02x" % (3 if status == 0 else 4))
-        words.append("0:21d:0024%04x%02x07%s" % (k, 2 if status == 1 else 3, points.hex()))
-    return " ".join(words + ["0:20e:00230024", "0:204:002401", "0:204:002300"])
+        points = b"".join(s16(x0 + k * pitch + x + int(tilt * (h - y) * w / (2 * h))) + s16(top + y)
+                          for x, y in shape)
+        words.append("%d:21b:%04x%02x" % (inst, cell, 3 if status == 0 else 4))
+        words.append("%d:21d:%04x%04x0307%s" % (inst, cell, k, points.hex()))
+    return words
+
+
+def lane_words(target, lanes, shown=(0, 0)):
+    """The lane cell arguments: cluster (draw the hidden cell, show it, then hide the other) and HUD (one cell,
+    redrawn in place; shown or hidden only when the row comes or goes). shown = (cluster cell, HUD shown)."""
+    words = []
+    if target in ("cluster", "both"):
+        if not lanes:
+            words += ["0:204:002400", "0:204:002300"]
+        else:
+            draw = 0x23 if shown[0] == 0x24 else 0x24
+            words += lane_row(0, draw, lanes, 283, 4, 20, 32, 30)
+            words += ["0:204:%04x01" % draw, "0:204:%04x00" % (0x47 - draw)]
+    if target in ("hud", "both"):
+        if not lanes:
+            words += ["2:204:002400"] if shown[1] else []
+        else:
+            words += lane_row(2, 0x24, lanes, 184, 74, 10, 14, 16) + ([] if shown[1] else ["2:204:002401"])
+    return " ".join(words)
 
 
 class Lanes(unittest.TestCase):
-    def test_lane_strip_messages(self):
+    def test_lane_cell_messages(self):
         cases = [[(2, 30), (1, 0), (0, -45)], [(1, -19)], [(2, 165)] * 8, []]
         for target in nav.TARGETS:
-            for lanes in cases:
-                words = ["%d/%d" % lane for lane in lanes] or ["none"]
-                self.assertEqual(core("lanes", target, *words).strip(), lane_words(target, lanes), (target, lanes))
+            for shown in ((0, 0), (0x24, 1), (0x23, 0)):
+                for lanes in cases:
+                    words = ["%d/%d" % lane for lane in lanes] or ["none"]
+                    self.assertEqual(core("lanes", target, "shown=%x/%d" % shown, *words).strip(),
+                                     lane_words(target, lanes, shown), (target, shown, lanes))
+
+    def test_no_outlines_and_never_the_side_masks(self):
+        """The 6WB fills only (outline style 02 draws nothing there); cells 0x21/0x22 darken the picture's sides."""
+        for target in nav.TARGETS:
+            for words in (core("lanes", target, "2/0", "1/0", "0/0"), core("show", target, 1, "300", "m")):
+                for word in words.split():
+                    inst, function, data = word.split(":")
+                    if function == "21d":
+                        self.assertEqual(data[8:10], "03", word)
+                    if function in ("204", "20e"):
+                        self.assertNotIn(data[:4], ("0021", "0022"), word)
+                        self.assertFalse(function == "20e" and data[4:8] in ("0021", "0022"), word)
 
 
 class Messages(unittest.TestCase):
@@ -228,12 +310,87 @@ class Messages(unittest.TestCase):
         for target in nav.TARGETS:
             self.assertEqual(core("hide", target).strip(), arguments_of(nav.hide_messages(target)), target)
 
+    def test_hud_shared_with_the_tachometer_strip(self):
+        """The HUD tachometer keeps the top 10 rows (its rpm strip in the twin picture): the arrow, roundabout and
+        camera are drawn below them, the twin is neither switched nor hidden; the cluster is drawn as before."""
+        env = dict(os.environ, PN_HUD_TOP="10")
+        def shared(*arguments):
+            return subprocess.run([BIN["core"], *[str(a) for a in arguments]], check=True, env=env,
+                                  stdout=subprocess.PIPE).stdout.decode().split()
+        for picture in (2, 0, "camera", 3):
+            alone = core("show", "hud", picture, "300", "m").split()
+            words = shared("show", "hud", picture, "300", "m")
+            self.assertTrue(any(w.split(":")[1] == "20e" for w in alone))
+            self.assertFalse(any(w.split(":")[1] == "20e" for w in words), picture)
+            self.assertNotIn("2:204:001f00", words)
+            self.assertIn("2:204:001f01", words)                     # the strip back on after the plane
+            for w in words:
+                _, function, data = w.split(":")
+                if function == "21d" and data.startswith("0020"):
+                    n = int(data[10:12], 16)
+                    ys = [int(data[12 + 8 * i + 4:12 + 8 * i + 8], 16) for i in range(n)]
+                    self.assertTrue(all(10 <= y <= 72 for y in ys), (picture, ys))
+            self.assertEqual(shared("show", "cluster", picture, "300", "m"),
+                             core("show", "cluster", picture, "300", "m").split())
+
     def test_distance_update_is_the_two_texts_of_show(self):
         for target in nav.TARGETS:
             whole = core("show", target, 2, "80", "m").split()
             texts = core("show", target, 2, "80", "m", "text").split()
             self.assertEqual(texts, [word for word in whole if word.split(":")[1] == "210"], target)
             self.assertTrue(texts)
+
+    def test_roundabout_ring_exit_arm_and_number(self):
+        """A roundabout exit is our own picture (nbte.nav has none): grey ring, white way through, the exit number;
+        filled convex polygons only, inside each HUD picture, and the texts as for an arrow."""
+        bounds = {"0": (0, 0, 221, 158), "2": (0, 0, 120, 72)}
+        for target in nav.TARGETS:
+            for exit_ in ("2@1", "0@2", "4@3", "5@4", "1@2:40", "3@12:-60"):
+                words = core("show", target, exit_, "300", "m").split()
+                fills = [w.split(":")[2][4:6] for w in words if w.split(":")[1] == "21b"]
+                polygons = [w for w in words if w.split(":")[1] == "21d"]
+                self.assertIn("03", fills, (target, exit_))
+                self.assertIn("04", fills, (target, exit_))
+                self.assertGreaterEqual(len(polygons), 15 * len(nav.TARGETS[target]), (target, exit_))
+                self.assertLess(len(words), 160)
+                for word in polygons:
+                    inst, _, data = word.split(":")
+                    self.assertEqual(data[8:10], "03", word)
+                    count = int(data[10:12], 16)
+                    self.assertLessEqual(count, 4, word)
+                    points = [(int(data[12 + 8 * k:16 + 8 * k], 16), int(data[16 + 8 * k:20 + 8 * k], 16))
+                              for k in range(count)]
+                    x0, y0, x1, y1 = (6, 0, 200, 120) if target == "6wa" else bounds[inst]
+                    for x, y in points:
+                        self.assertTrue(x0 <= x <= x1 and y0 <= y <= y1, (target, exit_, word))
+                self.assertEqual([w for w in words if w.split(":")[1] == "210"],
+                                 [w for w in core("show", target, 2, "300", "m").split() if w.split(":")[1] == "210"])
+                self.assertEqual(core("show", target, exit_, "300", "m", "text"),
+                                 core("show", target, 2, "300", "m", "text"))
+
+    def test_speed_camera_picture(self):
+        """Waze's speed camera alert: our own camera (grey and white convex polygons of up to eight points) where
+        the arrow stands, inside each HUD picture, and the distance texts as for an arrow."""
+        bounds = {"0": (0, 0, 221, 158), "2": (0, 0, 120, 72)}
+        for target in nav.TARGETS:
+            words = core("show", target, "camera", "350", "m").split()
+            fills = [w.split(":")[2][4:6] for w in words if w.split(":")[1] == "21b"]
+            polygons = [w for w in words if w.split(":")[1] == "21d"]
+            self.assertEqual(sorted(set(fills)), ["03", "04"], target)
+            self.assertEqual(len(polygons), 5 * len(nav.TARGETS[target]), target)
+            for word in polygons:
+                inst, _, data = word.split(":")
+                count = int(data[10:12], 16)
+                self.assertIn(count, (4, 8), word)
+                self.assertEqual(len(data), 12 + 8 * count, word)
+                x0, y0, x1, y1 = (6, 0, 200, 120) if target == "6wa" else bounds[inst]
+                for k in range(count):
+                    x, y = int(data[12 + 8 * k:16 + 8 * k], 16), int(data[16 + 8 * k:20 + 8 * k], 16)
+                    self.assertTrue(x0 <= x <= x1 and y0 <= y <= y1, (target, word))
+            self.assertEqual([w for w in words if w.split(":")[1] == "210"],
+                             [w for w in core("show", target, 2, "350", "m").split() if w.split(":")[1] == "210"])
+            self.assertEqual(core("show", target, "camera", "350", "m", "text"),
+                             core("show", target, 2, "350", "m", "text"))
 
     def test_unknown_target(self):
         self.assertEqual(subprocess.run([BIN["core"], "hide", "roof"], stdout=subprocess.PIPE).returncode, 1)
@@ -312,9 +469,110 @@ class Screen(unittest.TestCase):
                    5, "1000", "yd", "", 0)]
         for state in states:
             lines = core("screen", *state).split("\n")
-            self.assertEqual(len(lines), 8, state)                          # seven lines and the final newline
+            self.assertEqual(len(lines), 10, state)          # seven lines, two button labels, the final newline
+            self.assertTrue(lines[7].startswith("Hints: "), lines)
+            self.assertTrue(lines[8].startswith("Track on cluster: "), lines)
             for line in lines:
                 self.assertLessEqual(len(line), SCREEN_COLUMNS, line)
+
+
+class Waze(unittest.TestCase):
+    """Waze sends no maneuvers over iAP2: the card it draws on the CarPlay screen is read from the pixels. The
+    frames in tests/waze are drawn by tools/make_waze_data.py (no real Waze frames are in the repo)."""
+
+    def read(self, path):
+        with gzip.open(path, "rb") as frame:
+            return subprocess.run([BIN["waze"], "read"], input=frame.read(), check=True,
+                                  stdout=subprocess.PIPE).stdout.decode()
+
+    def test_cards_drawn_like_waze(self):
+        folder = os.path.join(APP, "tests", "waze")
+        with open(os.path.join(folder, "cases.json"), encoding="utf-8") as cases:
+            cases = json.load(cases)
+        self.assertGreaterEqual(len(cases), 15)
+        for case in cases:
+            words = self.read(os.path.join(folder, case["name"] + ".ppm.gz")).split("|")
+            found = case["found"]
+            if found is None:
+                self.assertEqual(words[0].strip(), "none", case["name"])
+                continue
+            if found == "off-route":
+                self.assertEqual(words[0].split()[0], "off-route", case["name"])
+                continue
+            self.assertEqual(words[0].split()[:5], ["card", str(found["layout"]), found["arrow"], found["distance"],
+                                                    found["unit"]], case["name"])
+            self.assertEqual(words[1], found["road"], case["name"])
+
+    def test_speed_camera_alert_cards(self):
+        """The alert card at the bottom left: a speed camera gives its distance, with or without the dock and under
+        a turn banner; another alert (not the camera icon) and frames without the card give none."""
+        folder = os.path.join(APP, "tests", "waze")
+        with open(os.path.join(folder, "cases.json"), encoding="utf-8") as cases:
+            cases = json.load(cases)
+        self.assertGreaterEqual(sum(1 for case in cases if case.get("camera")), 3)
+        for case in cases:
+            with gzip.open(os.path.join(folder, case["name"] + ".ppm.gz"), "rb") as frame:
+                words = subprocess.run([BIN["waze"], "alert"], input=frame.read(), check=True,
+                                       stdout=subprocess.PIPE).stdout.decode().split()
+            camera = case.get("camera")
+            self.assertEqual(words[:3], ["camera", camera["distance"], camera["unit"]] if camera else ["none"],
+                             case["name"])
+
+    def track(self, lines):
+        return subprocess.run([BIN["waze"], "track"], input="\n".join(lines).encode() + b"\n", check=True,
+                              stdout=subprocess.PIPE).stdout.decode().split("\n")[:-1]
+
+    def test_tracker_confirms_holds_and_settles_the_street(self):
+        shown = self.track(["0 right 300 m Main St",          # one frame is not enough
+                            "300 right 290 m Main St",         # two in a row: shown
+                            "600 left 280 m Oak Rd",           # a stray frame of another arrow changes nothing
+                            "900 right 270 m Mian St",         # a misread street once: kept
+                            "1200 right 250 m Main St",
+                            "1500 -",                          # the card is gone for a moment: held
+                            "5000 -",
+                            "5600 -"])                         # gone for four seconds: dropped
+        self.assertEqual(shown, ["-", "right 290 m|Main St|", "right 290 m|Main St|",
+                                 "right 270 m|Main St|", "right 250 m|Main St|", "right 250 m|Main St|",
+                                 "right 250 m|Main St|", "-"])
+
+    def test_tracker_off_route_after_two_pills(self):
+        shown = self.track(["0 right 300 m Main St", "300 right 290 m Main St",
+                            "600 off-route",                   # one pill: the hint stays
+                            "900 off-route",                   # two: off the route, no hint
+                            "1200 -",                          # a gap keeps the state
+                            "1500 left 400 m Oak Rd",          # a card again: back on a route
+                            "1800 left 380 m Oak Rd"])
+        self.assertEqual(shown, ["-", "right 290 m|Main St|", "right 290 m|Main St|", "off-route", "off-route",
+                                 "-", "left 380 m|Oak Rd|"])
+
+    def test_tracker_takes_a_new_street_after_two_frames(self):
+        shown = self.track(["0 left 1.2 km Oak Rd", "300 left 1.1 km Oak Rd", "600 left 1.0 km Elm St",
+                            "900 left 900 m Elm St"])
+        self.assertEqual(shown[2:], ["left 1.0 km|Oak Rd|", "left 900 m|Elm St|"])
+
+
+    def camera(self, lines):
+        return subprocess.run([BIN["waze"], "camera"], input="\n".join(lines).encode() + b"\n", check=True,
+                              stdout=subprocess.PIPE).stdout.decode().split("\n")[:-1]
+
+    def test_camera_holds_and_gives_way_to_a_close_turn(self):
+        shown = self.camera(["0 - -",
+                             "300 350 m -",                    # the alert alone: the camera at once
+                             "600 330 m 1.2 km",               # a far turn: the camera stays in front
+                             "900 300 m 250 m",                # a close turn comes first
+                             "1200 - 900 m",                   # the card is gone: held with its last distance
+                             "3400 - 900 m",
+                             "3500 - 900 m",                   # 2.5 s after the last alert: dropped
+                             "3800 - -"])
+        self.assertEqual(shown, ["-", "camera 350 m", "camera 330 m", "-", "camera 300 m", "camera 300 m", "-",
+                                 "-"])
+
+    def test_metres_of_waze_distances(self):
+        for distance, unit, metres in (("350", "m", 350), ("1,2", "km", 1200), ("1.2", "km", 1200),
+                                       ("0.3", "mi", 482), ("800", "ft", 243), ("", "m", -1)):
+            out = subprocess.run([BIN["waze"], "metres", distance, unit], check=True,
+                                 stdout=subprocess.PIPE).stdout.decode().strip()
+            self.assertEqual(out, str(metres), (distance, unit))
 
 
 class Daemon(unittest.TestCase):
@@ -373,6 +631,11 @@ class Daemon(unittest.TestCase):
         first = steps[0]
         self.wait(lambda: len(self.sent()) == 1, "no arrow")
         self.assertEqual(self.sent()[0], arguments_of(nav.show_messages(first[0], first[1], first[2], "both")))
+        tile = os.path.join(self.state, "tile.txt")                       # the main-menu tile (0.7.0)
+        self.wait(lambda: os.path.exists(tile) and open(tile).read().startswith(first[0] + "\n%s %s" % first[1:]),
+                  "tile.txt without the hint")
+        with open(tile) as source:
+            self.assertLessEqual(len(source.read().splitlines()[1]), 20)
         hud = os.path.join(self.state, "hud")
         self.assertTrue(os.path.exists(hud), "no HUD claim while the hint is shown")   # apps/hudtach gives way
         self.wait(lambda: "Next: %s, %s %s" % (ARROW_TEXT[first[0]], first[1], first[2]) in self.screen()
@@ -390,6 +653,44 @@ class Daemon(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(self.sent()[3], arguments_of(nav.hide_messages("both")))
         self.assertFalse(os.path.exists(hud), "HUD claim left after the stop")
+
+    def test_waze_picture_becomes_the_hint_when_the_phone_sends_none(self):
+        frame = os.path.join(self.dir, "frame.ppm")
+        with gzip.open(os.path.join(APP, "tests", "waze", "l0_roundabout_exit2.ppm.gz"), "rb") as source, \
+                open(frame, "wb") as out:
+            out.write(source.read())
+        self.start(target="cluster", waze_frame=frame, waze_poll_ms=100)
+        self.feed(packets(route_update(None, 1, source=("Waze", 0))))     # Waze: no maneuvers, only the picture
+        self.wait(lambda: "roundabout exit 2" in self.screen(), "no Waze hint on the screen", timeout=8)
+        self.wait(lambda: len(self.sent()) >= 1, "nothing sent for the Waze hint")
+        waze = os.path.join(self.state, "waze")
+        with open(waze) as source:
+            self.assertRegex(source.readline(), r"^\d+ hint 0 2 0 ")
+        tile = os.path.join(self.state, "tile.txt")                       # the Waze picture reaches the home tile too
+        self.wait(lambda: os.path.exists(tile) and open(tile).read().startswith("roundabout\n"),
+                  "the Waze hint is not in tile.txt")
+        self.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.process.wait(timeout=8), 0)
+        self.wait(lambda: not os.path.exists(waze), "the reader outlived the daemon")
+
+    def test_waze_speed_camera_becomes_the_hint(self):
+        frame = os.path.join(self.dir, "frame.ppm")
+        with gzip.open(os.path.join(APP, "tests", "waze", "alert_camera_uk.ppm.gz"), "rb") as source, \
+                open(frame, "wb") as out:
+            out.write(source.read())
+        self.start(target="cluster", waze_frame=frame, waze_poll_ms=100)
+        self.feed(packets(route_update(None, 1, source=("Waze", 0))))
+        self.wait(lambda: "speed camera, 350 m" in self.screen(), "no camera on the screen", timeout=8)
+        self.wait(lambda: len(self.sent()) >= 1, "nothing sent for the camera")
+        with open(os.path.join(self.state, "waze")) as source:
+            self.assertRegex(source.readline(), r"^\d+ camera 350 m$")
+
+    def test_maps_with_maneuvers_starts_no_picture_reader(self):
+        self.start(target="cluster", waze_frame=os.path.join(self.dir, "none.ppm"), waze_poll_ms=100)
+        self.feed(packets(maneuver_update(3, 2), route_update(3, 1, source=("Maps", 1))))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow from the phone")
+        time.sleep(0.5)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "waze")))
 
     def test_cluster_only_leaves_the_hud_alone(self):
         self.start(target="cluster")
@@ -676,11 +977,14 @@ class Daemon(unittest.TestCase):
         self.wait(lambda: len(self.sent()) == 2, "no lane row")
         self.assertEqual(self.sent(), [self.right_150("both"), lane_words("both", [(0, 0), (2, 90)])])
         self.wait(lambda: ".* Onto:" in self.screen() or "Lanes: .*" in self.screen(), "no lanes on the screen")
+        self.link(lane_guidance(1, lane_information(0, 2), lane_information(1, 2, (90,))))     # the row changes
+        self.wait(lambda: len(self.sent()) == 3, "no new lane row")
+        self.assertEqual(self.sent()[2], lane_words("both", [(2, 0), (2, 90)], shown=(0x24, 1)))
         self.link(route_update(1, distance="150", lane_index=1, lanes_showing=0))
-        self.wait(lambda: self.sent()[2:] == [lane_words("both", [])], "the row did not go")
+        self.wait(lambda: self.sent()[3:] == [lane_words("both", [], shown=(0x23, 1))], "the row did not go")
         self.process.send_signal(signal.SIGTERM)
         self.assertEqual(self.process.wait(timeout=5), 0)
-        self.assertEqual(self.sent()[3:], [arguments_of(nav.hide_messages("both"))])
+        self.assertEqual(self.sent()[4:], [arguments_of(nav.hide_messages("both"))])
 
     def test_lane_row_is_off_by_default(self):
         self.start(target="cluster")
@@ -743,11 +1047,62 @@ class Daemon(unittest.TestCase):
         shutil.copy(BIN["core"], binary)
         with open(os.path.join(self.dir, "libpnhook.so"), "w"):
             pass
-        self.start(hook_binary=binary)
+        self.start(hook="off", hook_binary=binary)
         self.wait(lambda: "Phone: no data, hook off" in self.screen(), "no hook line")
         subprocess.run([BIN["daemon"], "hook-on", "--state", self.state, "--dir", self.dir], check=True,
                        stdout=subprocess.PIPE)
         self.wait(lambda: "Phone: no data yet" in self.screen(), "the screen did not see the hook")
+
+    def test_screen_button_turns_the_hook_over(self):
+        """the file hook-flip (no button since 0.5.3, the hook follows the hints) still flips the hook"""
+        binary = os.path.join(self.dir, "mm-ipod")
+        shutil.copy(BIN["core"], binary)
+        with open(os.path.join(self.dir, "libpnhook.so"), "w"):
+            pass
+        self.start(hook="off", hook_binary=binary)
+        self.wait(lambda: "Phone: no data, hook off" in self.screen(), "no hook line")
+        flip = os.path.join(self.state, "hook-flip")
+        wrapper = os.path.join(self.state, "hook", "mm-ipod.sh")
+        open(flip, "w").close()
+        self.wait(lambda: os.path.exists(wrapper) and not os.path.exists(flip), "the button did not turn the hook on")
+        self.wait(lambda: "Phone: no data yet" in self.screen(), "the screen did not see the hook")
+        open(flip, "w").close()
+        self.wait(lambda: not os.path.exists(wrapper) and not os.path.exists(flip), "the button did not turn it off")
+        self.wait(lambda: "Phone: no data, hook off" in self.screen(), "the screen still says the hook is on")
+
+    def test_hook_follows_the_hints_switch(self):
+        """hook=auto (default): hints on put the hook in, the Hints button (file "off") takes it out and back"""
+        binary = os.path.join(self.dir, "mm-ipod")
+        shutil.copy(BIN["core"], binary)
+        with open(os.path.join(self.dir, "libpnhook.so"), "w"):
+            pass
+        self.start(hook_binary=binary)
+        wrapper = os.path.join(self.state, "hook", "mm-ipod.sh")
+        self.wait(lambda: os.path.exists(wrapper), "hints on but no hook")
+        self.wait(lambda: "Hints: on" in self.screen(), "no button label")
+        off = os.path.join(self.state, "off")
+        open(off, "w").close()
+        self.wait(lambda: not os.path.exists(wrapper), "hints off but the hook stayed")
+        self.wait(lambda: "Hints: off" in self.screen(), "the label did not follow")
+        os.unlink(off)
+        self.wait(lambda: os.path.exists(wrapper), "hints on again but no hook")
+
+    def test_hook_after_the_iap2_process_asks_to_reconnect(self):
+        """hints on while mm-ipod already runs from the stock binary: the screen asks to reconnect the phone until
+        that process ends"""
+        binary = os.path.join(self.dir, "mm-ipod")
+        shutil.copy(BIN["core"], binary)
+        with open(os.path.join(self.dir, "libpnhook.so"), "w"):
+            pass
+        proc = os.path.join(self.dir, "proc")
+        os.makedirs(os.path.join(proc, "4242"))
+        with open(os.path.join(proc, "4242", "exefile"), "w") as out:
+            out.write(binary + "\n")
+        self.start(hook_binary=binary, session_process="mm-ipod", proc=proc)
+        self.wait(lambda: "Phone: reconnect" in self.screen(), "no reconnect note")
+        shutil.rmtree(os.path.join(proc, "4242"))
+        self.wait(lambda: "Phone: reconnect" not in self.screen(), "the note stayed after mm-ipod ended",
+                  timeout=5)
 
     def test_hook_off_removes_the_wrapper(self):
         binary = os.path.join(self.dir, "mm-ipod")

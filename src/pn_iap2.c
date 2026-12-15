@@ -16,6 +16,8 @@
 #define DISTANCE_TO_MANEUVER_TEXT 11
 #define DISTANCE_TO_MANEUVER_UNIT 12
 #define MANEUVER_LIST             13
+#define SOURCE_NAME               19
+#define SOURCE_SUPPORTS_GUIDANCE  20
 /* ManeuverUpdate parameters */
 #define MANEUVER_INDEX 1
 #define MANEUVER_TYPE  3
@@ -105,6 +107,11 @@ int pn_arrow_of(int type, int has_angle, int exit_angle)
     return turn >= TURN_FROM ? PN_LEFT : PN_SLIGHT_LEFT;
 }
 
+int pn_exit_of(int type)
+{
+    return type >= 28 && type <= 46 ? type - 27 : 0;
+}
+
 static void forget_route(struct pn_session *session)
 {
     session->have_list = 0;
@@ -118,6 +125,8 @@ static void forget_route(struct pn_session *session)
     session->lane_showing = 1;
     memset(session->lane_sets, 0, sizeof session->lane_sets);
     session->next_lane_set = 0;
+    session->source_name[0] = 0;
+    session->source_guides = -1;
 }
 
 static void forget_playing(struct pn_session *session)
@@ -136,6 +145,7 @@ void pn_session_init(struct pn_session *session)
     session->status = -1;
     session->route_state = -1;
     session->lane_showing = 1;
+    session->source_guides = -1;
 }
 
 static struct pn_maneuver *maneuver_slot(struct pn_session *session, unsigned index)
@@ -192,6 +202,12 @@ static void apply_route_update(struct pn_session *session, const unsigned char *
             break;
         case DISTANCE_TO_MANEUVER_UNIT:
             session->unit = (int)number(data, size);
+            break;
+        case SOURCE_NAME:
+            text(session->source_name, sizeof session->source_name, data, size);
+            break;
+        case SOURCE_SUPPORTS_GUIDANCE:
+            session->source_guides = number(data, size) != 0;
             break;
         case MANEUVER_LIST:
             session->have_list = size >= 2;
@@ -478,6 +494,8 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
         if (!maneuver->has_type)
             return 0;
         hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
+        hint->exit = pn_exit_of(maneuver->type);
+        hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);
         snprintf(hint->distance, sizeof hint->distance, "%s", session->distance);
         hint->unit = g_units[session->unit];
         snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
@@ -538,4 +556,9 @@ int pn_track(const struct pn_session *session, struct pn_track *track)
     if (filed)
         snprintf(track->following, sizeof track->following, "%s", filed_title(session, session->index + 1));
     return 1;
+}
+
+int pn_source_without_guidance(const struct pn_session *session)
+{
+    return session->source_guides == 0;
 }

@@ -9,8 +9,25 @@
       <hmiAction id="20" target="300" />
       <raAction id="41" />
       <raAction id="42" />
+      <raAction id="43" />
       <hmiAction id="13" target="310" />
       <hmiAction id="14" target="320" />
+      <hmiAction id="15" target="330" />
+      <!-- Position on the HUD: sliders 331..336 press 101,103,..111, turn 102,104,..112; own digits 113; reset 114 -->
+      <raAction id="101" />
+      <raAction id="102" />
+      <raAction id="103" />
+      <raAction id="104" />
+      <raAction id="105" />
+      <raAction id="106" />
+      <raAction id="107" />
+      <raAction id="108" />
+      <raAction id="109" />
+      <raAction id="110" />
+      <raAction id="111" />
+      <raAction id="112" />
+      <raAction id="113" />
+      <raAction id="114" />
     </actions>
     <models>
       <raDataModel id="71" />
@@ -21,6 +38,29 @@
       <raDataModel id="76" />
       <raDataModel id="77" />
       <raDataModel id="78" />
+      <raDataModel id="79" />
+      <raDataModel id="80" />
+      <raGaugeModel id="121" increment="2" max="80" min="0" value="40" />
+      <raGaugeModel id="122" increment="2" max="80" min="0" value="40" />
+      <raGaugeModel id="123" increment="5" max="80" min="0" value="40" />
+      <raGaugeModel id="124" increment="2" max="120" min="0" value="0" />
+      <raGaugeModel id="125" increment="2" max="90" min="0" value="90" />
+      <raGaugeModel id="126" increment="1" max="32" min="0" value="10" />
+      <raDataModel id="127" />
+      <raDataModel id="128" />
+      <!-- the "Route" main-menu tile (pad 350, PlayNav 0.7.0): LT_Table_ID6L_Not_Pad, the next maneuver as a large
+           picture and "150 m  Main St" under it; a tap runs action 20 (this app's screen). Deck > Widget tile can
+           put it in the Navigation tile (docs/connecteddrive-weather.md 18.13) -->
+      <raListModel id="344" modelType="CustomMapping">
+        <columns>
+          <column key="Notification_Icon" targetType="Asset" />
+          <column key="Notification_Text" targetType="String" defaultValue="2" />
+          <column key="NoMessageVisible" targetType="Boolean" />
+          <column key="NoMessage_Text" targetType="String" defaultValue="2" />
+        </columns>
+      </raListModel>
+      <textIdModel id="345" textId="1" />
+      <imageIdModel id="346" imageId="58001" />
     </models>
     <events>
       <!-- shows the app's screen; triggered by the dev hook (state file "open"), see playnav_app.cpp -->
@@ -30,8 +70,9 @@
       <hmiState id="300" text="CarPlay Hints">
         <components>
           <label id="371" model="71" text="Hints on cluster"><properties><property id="2" value="false"/></properties></label>
-          <button id="301" action="41" text="Hints on / off" />
-          <button id="303" action="42" text="Media list on / off" />
+          <button id="301" action="41" model="79" text="Hints on / off" />
+          <button id="303" action="42" model="80" text="Track on cluster on / off" />
+          <button id="305" action="15" text="Position on the HUD" />
           <button id="304" action="14" text="Status" />
           <button id="302" action="13" text="How it works" />
           <label id="378" model="78" text="PlayNav"><properties><property id="2" value="false"/></properties></label>
@@ -47,16 +88,32 @@
           <label id="377" model="77" text=" "><properties><property id="2" value="false"/></properties></label>
         </components>
       </hmiState>
+      <hmiState id="330" parentId="300" text="Position on the HUD">
+        <components>
+          <label id="338" model="127" text="The HUD shows a sample hint"><properties><property id="2" value="false"/></properties></label>
+          <gauge id="331" action="101" changeAction="102" model="121" text="Arrow across" />
+          <gauge id="332" action="103" changeAction="104" model="122" text="Arrow height" />
+          <gauge id="333" action="105" changeAction="106" model="123" text="Arrow size" />
+          <button id="337" action="113" model="128" text="Own digits on / off" />
+          <gauge id="334" action="107" changeAction="108" model="124" text="Digits across" />
+          <gauge id="335" action="109" changeAction="110" model="125" text="Digits height" />
+          <gauge id="336" action="111" changeAction="112" model="126" text="Digits size" />
+          <button id="339" action="114" text="Back to the default place" />
+        </components>
+      </hmiState>
       <hmiState id="310" parentId="300" text="How it works">
         <components>
           <label id="381" text="CarPlay maps send the next turn;" />
           <label id="382" text="PlayNav shows it as an arrow and" />
           <label id="383" text="a distance on the cluster and HUD." />
-          <label id="384" text="Media list: the playing track" />
-          <label id="385" text="on the cluster (off at first)." />
-          <label id="387" text="Needs the phone data hook." />
+          <label id="384" text="Track on cluster: the playing" />
+          <label id="385" text="track in the cluster media list." />
+          <label id="387" text="Hints on also ask the iPhone for it." />
         </components>
       </hmiState>
     </hmiStates>
+    <hmiViews>
+      <pad id="350" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" action="20" model="344" textModel="345" iconModel="346" weight="15"><properties><property id="55" value="189bc703-9680-40cb-86a2-a82a0734b9e0"/></properties></pad>
+    </hmiViews>
   </pluginApp>
 </pluginApps>

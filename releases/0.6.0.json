@@ -1,0 +1,12 @@
+{
+  "name": "PlayNav",
+  "version": "0.6.0",
+  "sha256": "ce7802bff11fba3f8863011e0694d237ded8c5c75a89742ac21fc3ceffeb0658",
+  "bytes": 208237,
+  "files": 8,
+  "released": "2026-12-13",
+  "notes": [
+    "Waze hints from the phone screen; if CarPlay was connected before PlayNav started, the screen says to reconnect the phone to start hints"
+  ],
+  "requires": []
+}

@@ -40,7 +40,7 @@ CASES = [
 
 def build_formatter(folder):
     out = os.path.join(folder, "core_host")
-    sources = [os.path.join(APP, path) for path in ("tests/core_host.c", "src/pn_iap2.c", "src/pn_nav.c", "src/pn_list.c")]
+    sources = [os.path.join(APP, path) for path in ("tests/core_host.c", "src/pn_iap2.c", "src/pn_nav.c", "src/pn_layout.c", "src/pn_list.c")]
     subprocess.run(["cc", "-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE", "-I", os.path.join(APP, "vendor", "nbte", "c"),
                     "-I", os.path.join(APP, "src"), *sources, "-o", out], check=True)
     return out

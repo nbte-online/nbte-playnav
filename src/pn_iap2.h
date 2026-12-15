@@ -51,6 +51,10 @@ struct pn_hint {
     char distance[PN_DISTANCE_BYTES];   /* the phone's own text, e.g. "150" or "1.2" */
     const char *unit;              /* "km", "mi", "m", "yd", "ft" */
     char road[PN_TEXT_BYTES];
+    int exit;                      /* roundabout exit number (1 = the first), 0: not a roundabout */
+    int exit_angle;                /* roundabout: degrees clockwise from straight ahead to the exit road */
+    int camera;                    /* a speed camera ahead (Waze's alert): the distance is the camera's, the
+                                      picture a camera; arrow and exit are not drawn */
 };
 
 struct pn_lane {
@@ -96,6 +100,8 @@ struct pn_session {
     unsigned lane_index;           /* the lane set the phone shows now */
     struct pn_lane_set lane_sets[PN_LANE_SETS];
     int next_lane_set;
+    char source_name[PN_TEXT_BYTES];   /* the app that guides, e.g. "Waze"; "" not sent */
+    int source_guides;             /* -1 not sent, 0 the app sends no maneuvers (Waze on iOS), 1 it does */
     unsigned long syncs;           /* link resynchronisations: each one starts a new session */
     unsigned long packets;         /* link packets with correct checksums */
     unsigned long guidance_messages;
@@ -128,6 +134,21 @@ int pn_lanes(const struct pn_session *session, struct pn_lane_set *lanes);
 /* 1 and the track to show now, or 0: nothing plays or the title is not known. Never guessed. */
 int pn_track(const struct pn_session *session, struct pn_track *track);
 
+/* 1 when the guiding app said it sends no turn-by-turn data (RouteGuidanceUpdate parameter 20 is false, as
+ * Waze does): the hint then has to come from the CarPlay picture (pn_screen.h). */
+int pn_source_without_guidance(const struct pn_session *session);
+
 int pn_arrow_of(int type, int has_angle, int exit_angle);
+
+/* The roundabout exit number of an iAP2 maneuver type (RoundaboutExit1..19 = 28..46), else 0. */
+int pn_exit_of(int type);
+
+/* Degrees clockwise from straight ahead that an arrow stands for (straight 0, right 90, U-turn 180): the roundabout
+ * picture's exit when the phone gives no angle. In enum pn_arrow_id order. */
+static inline int pn_arrow_angle(int arrow)
+{
+    static const int angles[] = { 0, 45, 90, -45, -90, 180 };
+    return arrow >= 0 && arrow < (int)(sizeof angles / sizeof angles[0]) ? angles[arrow] : 0;
+}
 
 #endif

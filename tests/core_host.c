@@ -1,14 +1,19 @@
 /* core_host.c - host CLI around pn_iap2.c / pn_nav.c for tests/test_playnav.py and tools/screen_review.py:
- *   core_host decode CHUNK < stream      the hint after every CHUNK bytes, one line each ("-" = none)
+ *   core_host decode CHUNK < stream      the hint after every CHUNK bytes, one line each ("-" = none); a
+ *                                        roundabout exit as "left@3:-90 ..." (exit number, angle)
  *   core_host media CHUNK < stream       the media list arguments after every CHUNK bytes ("-" = no track)
  *   core_host route CHUNK < stream       after every CHUNK bytes: why route_state lanes ("-" = no lane row), where
  *                                        lanes are status/highlight/angle,angle;... ("x" = no highlight)
- *   core_host lanes TARGET STATUS[/HIGHLIGHT[/ANGLE,...]]...   the lane strip arguments ("none" = hide)
- *   core_host show TARGET ARROW DISTANCE UNIT [text]      the HudSend arguments, space separated
+ *   core_host lanes TARGET [shown=CELL/HUD] STATUS[/HIGHLIGHT[/ANGLE,...]]...   the lane cell arguments ("none" =
+ *                                        hide); shown: the cluster's lane cell on screen now (hex, 0 none) and
+ *                                        whether the HUD's is (0/1), default shown=0/0
+ *   core_host show TARGET ARROW DISTANCE UNIT [text]      the HudSend arguments, space separated;
+ *                                                         ARROW@EXIT[:ANGLE] draws a roundabout exit
  *   core_host hide TARGET
  *   core_host screen ENABLED TARGET AGE MESSAGES SENT FAILED RESULT MEDIA TITLE INDEX COUNT [ARROW DISTANCE UNIT ROAD SHOWN]
  *                    TITLE "" = no track; INDEX -1 = no place in the queue
  */
+#include <stdlib.h>
 #include "pn_nav.h"
 #include "pn_list.h"
 
@@ -24,10 +29,28 @@ static int print_args(int count)
     return 0;
 }
 
+/* "@3:-90" after the arrow for a roundabout exit (number and angle), else "" */
+static const char *exit_note(const struct pn_hint *hint)
+{
+    static char note[24];
+    note[0] = 0;
+    if (hint->exit > 0)
+        snprintf(note, sizeof note, "@%d:%d", hint->exit, hint->exit_angle);
+    return note;
+}
+
 static void fill_hint(struct pn_hint *hint, char **argv)
 {
     memset(hint, 0, sizeof *hint);
-    hint->arrow = (int)strtol(argv[0], 0, 10);
+    char *at;
+    hint->camera = !strcmp(argv[0], "camera");     /* a speed camera alert */
+    hint->arrow = hint->camera ? 0 : (int)strtol(argv[0], &at, 10);
+    if (hint->camera)
+        at = "";
+    if (*at == '@') {                              /* ARROW@EXIT[:ANGLE]: a roundabout exit */
+        hint->exit = (int)strtol(at + 1, &at, 10);
+        hint->exit_angle = *at == ':' ? (int)strtol(at + 1, 0, 10) : pn_arrow_angle(hint->arrow);
+    }
     snprintf(hint->distance, sizeof hint->distance, "%s", argv[1]);
     hint->unit = argv[2];
 }
@@ -43,7 +66,8 @@ int main(int argc, char **argv)
         while ((got = fread(chunk, 1, size, stdin)) > 0) {
             pn_feed(&session, chunk, (int)got);
             if (pn_hint(&session, &hint))
-                printf("%s %s %s|%s\n", pn_arrow_text(hint.arrow), hint.distance, hint.unit, hint.road);
+                printf("%s%s %s %s|%s\n", pn_arrow_text(hint.arrow), exit_note(&hint), hint.distance, hint.unit,
+                       hint.road);
             else
                 printf("-\n");
         }
@@ -80,6 +104,8 @@ int main(int argc, char **argv)
         while ((got = fread(chunk, 1, size, stdin)) > 0) {
             pn_feed(&session, chunk, (int)got);
             printf("%s %d ", whys[pn_why(&session)], session.route_state);
+            if (session.source_guides >= 0 || session.source_name[0])
+                printf("source=%s/%d ", session.source_name, pn_source_without_guidance(&session));
             if (!pn_lanes(&session, &lanes))
                 printf("-");
             for (k = 0; pn_lanes(&session, &lanes) && k < lanes.count; k++) {
@@ -97,9 +123,16 @@ int main(int argc, char **argv)
     }
     if (argc >= 4 && !strcmp(argv[1], "lanes")) {
         static struct pn_lane_set lanes;
-        int k;
+        struct pn_lane_cells cells = { 0, 0 };
+        int k, first = 3;
         memset(&lanes, 0, sizeof lanes);
-        for (k = 3; k < argc && strcmp(argv[3], "none") && lanes.count < PN_LANES; k++) {
+        if (!strncmp(argv[3], "shown=", 6)) {
+            char *at = argv[3] + 6;
+            cells.cluster = (unsigned)strtoul(at, &at, 16);
+            cells.hud = *at == '/' ? (int)strtol(at + 1, 0, 10) : 0;
+            first = 4;
+        }
+        for (k = first; k < argc && strcmp(argv[first], "none") && lanes.count < PN_LANES; k++) {
             struct pn_lane *lane = &lanes.lanes[lanes.count++];
             char *at = argv[k];
             lane->status = (int)strtol(at, &at, 10);
@@ -115,11 +148,23 @@ int main(int argc, char **argv)
                 else
                     break;
         }
-        return print_args(pn_lane_args(argv[2], lanes.count ? &lanes : 0, g_args));
+        return print_args(pn_lane_args(argv[2], lanes.count ? &lanes : 0, &cells, g_args));
     }
     if ((argc == 6 || argc == 7) && !strcmp(argv[1], "show")) {
+        if (getenv("PN_HUD_TOP"))                    /* rows the HUD tachometer keeps */
+            pn_hud_top = atoi(getenv("PN_HUD_TOP"));
         fill_hint(&hint, argv + 3);
         return print_args(pn_show_args(argv[2], &hint, argc == 7, g_args));
+    }
+    if ((argc == 2 || argc == 6) && !strcmp(argv[1], "tile")) {   /* tile [ARROW DISTANCE UNIT ROAD] */
+        char text[96];
+        if (argc == 6) {
+            fill_hint(&hint, argv + 2);
+            snprintf(hint.road, sizeof hint.road, "%s", argv[5]);
+        }
+        pn_tile(argc == 6 ? &hint : 0, text, sizeof text);
+        fputs(text, stdout);
+        return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "hide"))
         return print_args(pn_hide_args(argv[2], g_args));

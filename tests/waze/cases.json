@@ -1,0 +1,189 @@
+[
+ {
+  "name": "l0_right_m",
+  "found": {
+   "layout": 0,
+   "arrow": "right",
+   "distance": "300",
+   "unit": "m",
+   "road": "Khreshchatyk"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_left_km_slide",
+  "found": {
+   "layout": 0,
+   "arrow": "left",
+   "distance": "1.2",
+   "unit": "km",
+   "road": "Bandery Ave"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_straight_cyrillic",
+  "found": {
+   "layout": 0,
+   "arrow": "straight",
+   "distance": "2.5",
+   "unit": "km",
+   "road": "вул. Хрещатик"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_uturn_small",
+  "found": {
+   "layout": 0,
+   "arrow": "uturn",
+   "distance": "50",
+   "unit": "m",
+   "road": ""
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_no_dock_uturn",
+  "found": {
+   "layout": 0,
+   "arrow": "uturn",
+   "distance": "0",
+   "unit": "m",
+   "road": "Calle Mayor"
+  },
+  "camera": null
+ },
+ {
+  "name": "l1_slight_right_light",
+  "found": {
+   "layout": 1,
+   "arrow": "slight_right",
+   "distance": "800",
+   "unit": "ft",
+   "road": "Main St"
+  },
+  "camera": null
+ },
+ {
+  "name": "l1_slight_left_dark",
+  "found": {
+   "layout": 1,
+   "arrow": "slight_left",
+   "distance": "0.3",
+   "unit": "mi",
+   "road": "Oak Rd"
+  },
+  "camera": null
+ },
+ {
+  "name": "l1_right_dark_map",
+  "found": {
+   "layout": 1,
+   "arrow": "right",
+   "distance": "150",
+   "unit": "m",
+   "road": "Peremohy"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_roundabout_exit2",
+  "found": {
+   "layout": 0,
+   "arrow": "straight@exit2",
+   "distance": "580",
+   "unit": "m",
+   "road": "Avenida de la Universidad"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_roundabout_shield",
+  "found": {
+   "layout": 0,
+   "arrow": "right@exit1",
+   "distance": "110",
+   "unit": "m",
+   "road": "Carrer del Puig"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_two_lines_accents",
+  "found": {
+   "layout": 0,
+   "arrow": "left",
+   "distance": "60",
+   "unit": "m",
+   "road": "Avenida de Benito Pérez Galdós"
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_low_under_buttons",
+  "found": {
+   "layout": 0,
+   "arrow": "left",
+   "distance": "900",
+   "unit": "m",
+   "road": ""
+  },
+  "camera": null
+ },
+ {
+  "name": "l0_back_to_route",
+  "found": "off-route",
+  "camera": null
+ },
+ {
+  "name": "l0_back_to_route_low",
+  "found": "off-route",
+  "camera": null
+ },
+ {
+  "name": "alert_camera_uk",
+  "found": null,
+  "camera": {
+   "distance": "350",
+   "unit": "m"
+  }
+ },
+ {
+  "name": "alert_camera_en_no_dock",
+  "found": null,
+  "camera": {
+   "distance": "1.2",
+   "unit": "km"
+  }
+ },
+ {
+  "name": "alert_hazard",
+  "found": null,
+  "camera": null
+ },
+ {
+  "name": "l0_turn_and_camera",
+  "found": {
+   "layout": 0,
+   "arrow": "left",
+   "distance": "900",
+   "unit": "m",
+   "road": "Oak Rd"
+  },
+  "camera": {
+   "distance": "410",
+   "unit": "m"
+  }
+ },
+ {
+  "name": "none_map",
+  "found": null,
+  "camera": null
+ },
+ {
+  "name": "none_dark_map",
+  "found": null,
+  "camera": null
+ }
+]
