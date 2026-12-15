@@ -12,6 +12,8 @@
  *   playnav-qnx serve  [--state DIR] [--dir PLUGIN_DIR]   run (foreground; the HMI plugin spawns it detached)
  *   playnav-qnx stop   [--state DIR]                      hides the hint, then ends the daemon
  *   playnav-qnx status [--state DIR]                      print the screen text
+ *   playnav-qnx grab   [--state DIR] [--dir PLUGIN_DIR]   one frame of the screen into <state>/unknown-N.txt (the
+ *                                                         daemon starts it for the record, below)
  *   playnav-qnx hook-on | hook-off | hook-status [--state DIR] [--dir PLUGIN_DIR]     the iAP2 hook, see below
  *
  * PLUGIN_DIR holds hudsend and the optional playnav.conf (key=value):
@@ -32,6 +34,13 @@
  *   detect_s=30                           target=auto: look for the displays again this long after none (or an
  *                                         unsure cluster) was found or a send was not taken
  *   proc=/proc                            tests: where the processes are listed (<proc>/<pid>/exefile)
+ *   record=on | off                       while Diag is installed next to PlayNav: each maneuver type that has no
+ *                                         arrow of its own (off-ramp, keep left, arrival...) once per start into
+ *                                         <record_dir>/maneuvers.log (type, angle, numeric parameters, lanes; no
+ *                                         road names), with a frame of the CarPlay screen (up to 4, in the state
+ *                                         dir, RAM): the Diag page shows both. The frame can show the map: it goes
+ *                                         to the admin page of this car only, never anywhere public
+ *   record_dir=/var/opt/playnav           where maneuvers.log is kept (stops at 32 KB)
  *   media=off | on                        the playing track on the cluster's media list at start; default off
  *   hook=auto | off | on                  the iAP2 hook follows the hints switch (in while hints are on, out when
  *                                         they are switched off); off = never touched; on = auto (older configs)
@@ -39,7 +48,8 @@
  *   sink=FILE                             tests: append the hudsend arguments to FILE instead of running hudsend
  *                                         (media list lines start with "-H ca@102"); target=auto still asks
  *                                         <dir>/hudsend (a fake one) for the displays, without one it means both
- * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, tile.txt, playnav.log, hook.log
+ * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, tile.txt, playnav.log, unknown-N.txt
+ * (record=, frames in base64 PPM), hook.log
  * (written by the hook inside mm-ipod), hook/ (wrapper and copy), and the switches:
  *   off    exists = hints are switched off (the screen's button creates and removes it)
  *   hook-flip  exists = turn the iAP2 hook over once: the daemon removes it and turns the hook on when it is off,
@@ -73,7 +83,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.6.0"
+#define PN_VERSION "0.8.0"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
@@ -82,6 +92,10 @@
 #define RETRY_S 3                    /* wait this long after a failed send */
 #define HUDSEND_TIMEOUT "6"
 #define SIGNAL_TERMINATE 15
+#define RECORD_TYPES 32              /* each maneuver type is recorded once per start */
+#define RECORD_LIMIT (32 * 1024)     /* maneuvers.log stops growing here: it lives on flash */
+#define RECORD_FRAMES 4              /* frames kept in the state dir (RAM): unknown-1.txt .. unknown-4.txt */
+#define FRAME_SHRINK 3               /* 1440 x 540 -> 480 x 180: the turn card stays readable, the file ~350 KB */
 
 static char g_state[160] = "/dev/shmem/playnav";
 static char g_layout_path[200] = LAYOUT_DEFAULT;
@@ -100,6 +114,12 @@ static char g_waze_frame[200];       /* waze_frame=PATH: read this PPM instead o
 static char g_waze_record[200];      /* waze_record=DIR: keep the frames whose reading changed (up to 300) */
 static long g_waze_poll_ms = 500;    /* waze_poll_ms= */
 static int g_waze_pid;               /* the child reading the picture (playnav-qnx waze), 0 none */
+static int g_record = 1;             /* record=on: maneuvers without an arrow of their own go to the record (and a
+                                      * frame of the screen with them), while Diag is installed; off */
+static char g_record_dir[200] = "/var/opt/playnav";   /* record_dir=: where maneuvers.log is kept (flash) */
+static int g_recorded[RECORD_TYPES];  /* maneuver types recorded since the start */
+static int g_recorded_count;
+static int g_grab_pid;               /* the child saving a frame (playnav-qnx grab), 0 none */
 static char g_self[200];             /* this program, to start the child */
 static long g_stale_s = 60;
 static long g_grace_s = 8, g_wait_s = 3;
@@ -267,6 +287,10 @@ static void load_config(void)
                 snprintf(g_waze_frame, sizeof g_waze_frame, "%s", value);
             else if (!strcmp(key, "waze_record") && strlen(value) < sizeof g_waze_record)
                 snprintf(g_waze_record, sizeof g_waze_record, "%s", value);
+            else if (!strcmp(key, "record"))
+                g_record = strcmp(value, "off") != 0;
+            else if (!strcmp(key, "record_dir") && strlen(value) < sizeof g_record_dir)
+                snprintf(g_record_dir, sizeof g_record_dir, "%s", value);
             else if (!strcmp(key, "waze_poll_ms"))
                 g_waze_poll_ms = strtol(value, 0, 10) >= 100 ? strtol(value, 0, 10) : 500;
         }
@@ -1227,38 +1251,44 @@ static int cmd_waze(void)
     return 0;
 }
 
+/* Starts "playnav-qnx WORD --state STATE --dir DIR" detached, its output to /dev/null: the pid, or 0. */
+static int spawn_self(char *word)
+{
+    static char name[] = "playnav-qnx", state[] = "--state", dir[] = "--dir";
+    char *argv[7], *envp[1] = { 0 };
+    int pid, null_fd = open("/dev/null", O_RDWR);
+    argv[0] = name; argv[1] = word; argv[2] = state; argv[3] = g_state; argv[4] = dir; argv[5] = g_dir;
+    argv[6] = 0;
+    if (null_fd < 0)
+        return 0;
+#ifdef QNX_TARGET
+    {
+        struct qm_inheritance inherit;
+        int fd_map[3] = { null_fd, null_fd, null_fd };
+        memset(&inherit, 0, sizeof inherit);
+        pid = spawn(g_self, 3, fd_map, &inherit, argv, envp);
+    }
+#else
+    pid = fork();
+    if (pid == 0) {
+        dup2(null_fd, 0); dup2(null_fd, 1); dup2(null_fd, 2);
+        execve(g_self, argv, envp);
+        _exit(127);
+    }
+#endif
+    close(null_fd);
+    return pid < 0 ? 0 : pid;
+}
+
 static void waze_child(int wanted)
 {
+    static char word[] = "waze";
     if (g_waze_pid && waitpid(g_waze_pid, 0, WAIT_NOHANG) == g_waze_pid) {
         log_line("waze: reader %d ended", g_waze_pid);
         g_waze_pid = 0;
     }
     if (wanted && !g_waze_pid) {
-        static char name[] = "playnav-qnx", word[] = "waze", state[] = "--state", dir[] = "--dir";
-        char *argv[7], *envp[1] = { 0 };
-        int null_fd = open("/dev/null", O_RDWR);
-        argv[0] = name; argv[1] = word; argv[2] = state; argv[3] = g_state; argv[4] = dir; argv[5] = g_dir;
-        argv[6] = 0;
-        if (null_fd < 0)
-            return;
-#ifdef QNX_TARGET
-        {
-            struct qm_inheritance inherit;
-            int fd_map[3] = { null_fd, null_fd, null_fd };
-            memset(&inherit, 0, sizeof inherit);
-            g_waze_pid = spawn(g_self, 3, fd_map, &inherit, argv, envp);
-        }
-#else
-        g_waze_pid = fork();
-        if (g_waze_pid == 0) {
-            dup2(null_fd, 0); dup2(null_fd, 1); dup2(null_fd, 2);
-            execve(g_self, argv, envp);
-            _exit(127);
-        }
-#endif
-        close(null_fd);
-        if (g_waze_pid < 0)
-            g_waze_pid = 0;
+        g_waze_pid = spawn_self(word);
         log_line("waze: reader %d started", g_waze_pid);
     } else if (!wanted && g_waze_pid) {
         kill(g_waze_pid, SIGNAL_TERMINATE);
@@ -1266,6 +1296,86 @@ static void waze_child(int wanted)
         log_line("waze: reader %d stopped", g_waze_pid);
         g_waze_pid = 0;
     }
+}
+
+/* ---- the record of maneuvers without an arrow of their own ---------------------------------------------------- */
+
+/* Recording needs Diag next to PlayNav. Diag is an admin-only tool for debugging and tuning: only the nbte.online
+ * admin installs it (audience=admin, never shown in the catalog), and having it on the car is the owner's consent
+ * that this car's logs, this record and its frames go to the admin page. Without Diag nothing is recorded. */
+static int record_allowed(void)
+{
+    char path[260];
+    snprintf(path, sizeof path, "%s/../Diag/nbtapp.ini", g_dir);
+    return g_record && access(path, 0) == 0;
+}
+
+static int record_seen(int type)
+{
+    int i;
+    for (i = 0; i < g_recorded_count; i++)
+        if (g_recorded[i] == type)
+            return 1;
+    if (g_recorded_count < RECORD_TYPES)
+        g_recorded[g_recorded_count++] = type;
+    return 0;
+}
+
+/* The phone names a maneuver we draw only a stand-in arrow for (an off-ramp, keep left, arrival): note it once per
+ * type in maneuvers.log, without road names, and have a frame of the CarPlay screen saved next to the state. */
+static void record_unknown(const struct pn_hint *hint)
+{
+    char line[300], about[200], lanes_text[64] = "-", path[260];
+    struct pn_lane_set lanes;
+    int type, fd;
+    if (g_grab_pid && waitpid(g_grab_pid, 0, WAIT_NOHANG) == g_grab_pid)
+        g_grab_pid = 0;
+    if (!pn_unknown_maneuver(&g_session, &type, about, sizeof about) || record_seen(type) || !record_allowed())
+        return;
+    if (pn_lanes(&g_session, &lanes))
+        pn_lane_text(&lanes, lanes_text, sizeof lanes_text);
+    mkdir(g_record_dir, 0755);
+    snprintf(path, sizeof path, "%s/maneuvers.log", g_record_dir);
+    snprintf(line, sizeof line, "%ld %s drawn=%s distance=%s%s lanes=%s source=%s\n", (long)time(0), about,
+             pn_arrow_text(hint->arrow), hint->distance, hint->unit ? hint->unit : "",
+             lanes_text, g_session.source_name[0] ? g_session.source_name : "-");
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0 && lseek(fd, 0, SEEK_END) < RECORD_LIMIT)
+        write(fd, line, strlen(line));
+    if (fd >= 0)
+        close(fd);
+    if (!g_grab_pid) {
+        static char word[] = "grab";
+        g_grab_pid = spawn_self(word);
+    }
+    log_line("record: maneuver type %d without its own arrow", type);
+}
+
+/* playnav-qnx grab: one frame of the screen (or waze_frame=) into the first free unknown-N.txt of the state dir. */
+static int cmd_grab(void)
+{
+    struct pn_frame frame;
+    char path[260], why[160];
+    int slot;
+    load_config();
+    for (slot = 1; slot <= RECORD_FRAMES; slot++) {
+        snprintf(path, sizeof path, "%s/unknown-%d.txt", g_state, slot);
+        if (access(path, 0) != 0)
+            break;
+    }
+    if (slot > RECORD_FRAMES)
+        return 0;
+    if (g_waze_frame[0] ? pn_ppm_load(g_waze_frame, &frame) != 0
+                        : pn_screen_open(why, sizeof why) != 0 || pn_screen_grab(&frame) != 0) {
+        log_line("grab: no frame");
+        return 1;
+    }
+    if (pn_ppm_save_text(path, &frame, FRAME_SHRINK) != 0) {
+        log_line("grab: %s not written", path);
+        return 1;
+    }
+    log_line("grab: unknown-%d.txt", slot);
+    return 0;
 }
 
 /* The child's reading: 1 and the hint, 0 none (note says why), -1 nothing fresh from the child. */
@@ -1387,6 +1497,8 @@ static int cmd_serve(void)
         read_stream();
         watch_session();
         have = pn_hint(&g_session, &hint);
+        if (have && enabled && !g_waze_pid)
+            record_unknown(&hint);
         stale = g_stale_s > 0 && g_last_guidance >= 0 && (long)time(0) - g_last_guidance >= g_stale_s;
         wanted = wanted_hint(&hint, have, &note);
         waze_child(enabled && !yielding && (g_waze == 2 || (g_waze && pn_source_without_guidance(&g_session))));
@@ -1448,13 +1560,15 @@ int main(int argc, char **argv)
         return cmd_serve();
     if (!strcmp(command, "waze"))
         return cmd_waze();
+    if (!strcmp(command, "grab"))
+        return cmd_grab();
     if (!strcmp(command, "stop"))
         return cmd_stop();
     if (!strcmp(command, "status"))
         return cmd_status();
     if (!strcmp(command, "hook-on") || !strcmp(command, "hook-off") || !strcmp(command, "hook-status"))
         return cmd_hook(command);
-    printf("playnav " PN_VERSION "\nusage: playnav-qnx serve|stop|status|waze|hook-on|hook-off|hook-status"
+    printf("playnav " PN_VERSION "\nusage: playnav-qnx serve|stop|status|waze|grab|hook-on|hook-off|hook-status"
            " [--state DIR] [--dir PLUGIN_DIR]\n");
     return 64;
 }

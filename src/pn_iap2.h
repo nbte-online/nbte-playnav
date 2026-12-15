@@ -27,6 +27,7 @@
 #define PN_LANE_SETS     8         /* lane sets remembered by index; the oldest gives way */
 #define PN_LANES         8         /* lanes of one set, left to right */
 #define PN_LANE_ANGLES   4
+#define PN_PARAMS_BYTES  96        /* a maneuver's parameters in short, for the record of maneuvers without an arrow */
 
 /* RouteGuidanceUpdate route state (iAP2): -1 not sent yet */
 enum pn_route_state { PN_NO_ROUTE_SET, PN_ROUTE_SET, PN_ARRIVED, PN_LOADING, PN_LOCATING, PN_REROUTING,
@@ -44,6 +45,7 @@ struct pn_maneuver {
     int has_type, type;
     int has_angle, exit_angle;     /* degrees clockwise from straight ahead */
     char road[PN_TEXT_BYTES];      /* road after the maneuver */
+    char params[PN_PARAMS_BYTES];  /* its last ManeuverUpdate: "id=hex" for numbers, "id:Nb" for longer (texts) */
 };
 
 struct pn_hint {
@@ -139,6 +141,17 @@ int pn_track(const struct pn_session *session, struct pn_track *track);
 int pn_source_without_guidance(const struct pn_session *session);
 
 int pn_arrow_of(int type, int has_angle, int exit_angle);
+
+/* 1 when the arrow of an iAP2 maneuver type is the maneuver's own (a turn, a U-turn, a roundabout exit), 0 when
+ * pn_arrow_of only stands in for it (an off-ramp, keep left, arrival...): those are worth recording. */
+int pn_arrow_known(int type);
+
+/* A short English name of an iAP2 maneuver type ("off ramp"), "?" beyond the list. */
+const char *pn_maneuver_name(int type);
+
+/* 1 and a line about the current maneuver when its arrow only stands in (pn_arrow_known is 0): type, name, angle
+ * and parameters, never its texts (road names say where the car is). 0 otherwise. */
+int pn_unknown_maneuver(const struct pn_session *session, int *type, char *out, size_t capacity);
 
 /* The roundabout exit number of an iAP2 maneuver type (RoundaboutExit1..19 = 28..46), else 0. */
 int pn_exit_of(int type);

@@ -153,6 +153,20 @@ then `pictures`.
 This is not the CarPlay map itself (T55): that needs the phone's video surface placed in the tile, see
 `docs/roadmap.md` T55.
 
+## Maneuvers without an arrow are recorded for the admin (0.8.0)
+
+When CarPlay sends a maneuver we have no arrow for (an off ramp, a ferry, an arrival side...), the cluster shows
+the nearest arrow we have, and `playnav-qnx` writes one line to `/var/opt/playnav/maneuvers.log`: the type number
+and its name, the angle, the other parameters (numbers as hex, texts only as their length: no street names),
+what was drawn, the distance and the lanes. Each type is written once per run; the file stops at 32 KB.
+With it, `playnav-qnx grab` saves the current CarPlay frame, shrunk 3 times, as `unknown-N.txt` (at most 4; a PPM
+in base64, decode: `tail -n +2 FILE | base64 -d > f.ppm`).
+
+This runs only when the admin tool Diag is installed next to PlayNav (its `nbtapp.ini`): Diag is installed by the
+admin alone, and installing it is the owner's consent. Diag serves `/var/opt/playnav` to the admin page of that
+car only; nothing is published. `record=off` in `playnav.conf` turns it off, `record_dir=` moves it.
+We use the records to see which arrows are still missing.
+
 ## Build and check
 
 ```bash

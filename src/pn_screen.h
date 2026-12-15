@@ -25,4 +25,9 @@ int pn_ppm_load(const char *path, struct pn_frame *frame);
 /* The frame (or the part x, y, width, height of it) as a binary PPM file, through path.tmp: 0, or -1. */
 int pn_ppm_save(const char *path, const struct pn_frame *frame, int x, int y, int width, int height);
 
+/* The frame scaled down by `shrink` (every shrink-th pixel) as a PPM file in base64, through path.tmp: a text file,
+ * so App Installer can hand it to the Diag page (it serves *.txt, not pictures). The first line says how to decode
+ * it. 0, or -1. */
+int pn_ppm_save_text(const char *path, const struct pn_frame *frame, int shrink);
+
 #endif

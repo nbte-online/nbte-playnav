@@ -27,7 +27,7 @@
 #include "nbte_pad.hpp"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.7.0"
+#define PN_APP_VERSION "0.8.0"
 
 namespace {
 

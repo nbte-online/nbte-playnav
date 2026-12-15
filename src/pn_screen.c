@@ -194,3 +194,85 @@ int pn_screen_grab(struct pn_frame *frame)
     frame->pixels = PN_PIXELS_BGRX;
     return 0;
 }
+
+/* Base64 of `length` bytes (a multiple of 3 except at the end) into out; the characters written. */
+static int base64(const unsigned char *in, int length, char *out)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int i, n = 0;
+    for (i = 0; i < length; i += 3) {
+        unsigned v = (unsigned)in[i] << 16 | (i + 1 < length ? (unsigned)in[i + 1] << 8 : 0)
+                     | (i + 2 < length ? in[i + 2] : 0);
+        out[n++] = digits[v >> 18 & 63];
+        out[n++] = digits[v >> 12 & 63];
+        out[n++] = i + 1 < length ? digits[v >> 6 & 63] : '=';
+        out[n++] = i + 2 < length ? digits[v & 63] : '=';
+    }
+    return n;
+}
+
+/* Writes bytes through a 57-byte line buffer: each full buffer becomes one 76-character base64 line. */
+struct base64_writer {
+    int fd, ok, used;
+    unsigned char pending[57];
+};
+
+static void base64_flush(struct base64_writer *w)
+{
+    char line[80];
+    int n;
+    if (!w->used)
+        return;
+    n = base64(w->pending, w->used, line);
+    line[n++] = '\n';
+    w->ok = w->ok && write(w->fd, line, (size_t)n) == n;
+    w->used = 0;
+}
+
+static void base64_put(struct base64_writer *w, const unsigned char *data, int length)
+{
+    while (length-- > 0) {
+        w->pending[w->used++] = *data++;
+        if (w->used == (int)sizeof w->pending)
+            base64_flush(w);
+    }
+}
+
+int pn_ppm_save_text(const char *path, const struct pn_frame *frame, int shrink)
+{
+    static const char note[] = "# PlayNav: a CarPlay frame, PPM in base64. "
+                               "Decode: tail -n +2 FILE | base64 -d > f.ppm\n";
+    char temporary[260], header[48];
+    struct base64_writer w;
+    int width, height, i, k, length;
+    if (shrink < 1 || frame->width < shrink || frame->height < shrink)
+        return -1;
+    width = frame->width / shrink;
+    height = frame->height / shrink;
+    snprintf(temporary, sizeof temporary, "%s.tmp", path);
+    w.fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (w.fd < 0)
+        return -1;
+    w.used = 0;
+    w.ok = write(w.fd, note, sizeof note - 1) == (ssize_t)(sizeof note - 1);
+    length = snprintf(header, sizeof header, "P6\n%d %d\n255\n", width, height);
+    base64_put(&w, (const unsigned char *)header, length);
+    for (i = 0; w.ok && i < height; i++) {
+        const unsigned char *p = frame->data + (long)i * shrink * frame->stride;
+        for (k = 0; k < width; k++) {
+            const unsigned char *q = p + (long)k * shrink * (frame->pixels == PN_PIXELS_RGB ? 3 : 4);
+            unsigned char rgb[3];
+            rgb[0] = frame->pixels == PN_PIXELS_RGB ? q[0] : q[2];
+            rgb[1] = q[1];
+            rgb[2] = frame->pixels == PN_PIXELS_RGB ? q[2] : q[0];
+            base64_put(&w, rgb, 3);
+        }
+    }
+    base64_flush(&w);
+    close(w.fd);
+    if (!w.ok || rename(temporary, path) != 0) {
+        unlink(temporary);
+        return -1;
+    }
+    return 0;
+}

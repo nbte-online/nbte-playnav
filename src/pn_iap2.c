@@ -107,6 +107,41 @@ int pn_arrow_of(int type, int has_angle, int exit_angle)
     return turn >= TURN_FROM ? PN_LEFT : PN_SLIGHT_LEFT;
 }
 
+int pn_arrow_known(int type)
+{
+    switch (type) {
+    case 1: case 2: case 3: case 4: case 18: case 20: case 21: case 26:
+    case 47: case 48: case 49: case 50: case 51:
+        return 1;
+    }
+    return pn_exit_of(type) > 0;
+}
+
+const char *pn_maneuver_name(int type)
+{
+    static const char *const names[] = {      /* iAP2 ManeuverType 0..27; second-hand, not yet
+                                                  * confirmed on a recorded session (the record shows the number) */
+        "no turn", "left", "right", "straight", "U-turn", "follow road", "enter roundabout", "exit roundabout",
+        "off ramp", "on ramp", "arrive end of navigation", "start route", "arrive at destination", "keep left",
+        "keep right", "enter ferry", "exit ferry", "change ferry", "start route with U-turn", "U-turn at roundabout",
+        "left at end", "right at end", "highway off ramp left", "highway off ramp right", "arrive left",
+        "arrive right", "U-turn when possible", "arrive end of directions" };
+    if (type >= 0 && type < (int)(sizeof names / sizeof names[0]))
+        return names[type];
+    if (pn_exit_of(type))
+        return "roundabout exit";
+    switch (type) {
+    case 47: return "sharp left";
+    case 48: return "sharp right";
+    case 49: return "slight left";
+    case 50: return "slight right";
+    case 51: return "change highway";
+    case 52: return "change highway left";
+    case 53: return "change highway right";
+    }
+    return "?";
+}
+
 int pn_exit_of(int type)
 {
     return type >= 28 && type <= 46 ? type - 27 : 0;
@@ -218,6 +253,33 @@ static void apply_route_update(struct pn_session *session, const unsigned char *
     }
 }
 
+/* The parameters of an update in short: numbers of up to 4 bytes in hex, anything longer (a text) only by its size,
+ * so no road name gets into the record. The index is left out: it says nothing about the maneuver. */
+static void describe_parameters(char *out, size_t capacity, const unsigned char *body, int length)
+{
+    size_t used = 0;
+    int at, step;
+    out[0] = 0;
+    for (at = 0; at + 4 <= length && used + 1 < capacity; at += step) {
+        unsigned id = u16(body + at + 2);
+        int size, n;
+        step = (int)u16(body + at);
+        if (step < 4 || at + step > length)
+            break;
+        size = step - 4;
+        if (id == MANEUVER_INDEX)
+            continue;
+        n = size <= 4 ? snprintf(out + used, capacity - used, "%s%u=%lx", used ? " " : "", id,
+                                 number(body + at + 4, size))
+                      : snprintf(out + used, capacity - used, "%s%u:%db", used ? " " : "", id, size);
+        if (n < 0 || (size_t)n >= capacity - used) {
+            out[used] = 0;
+            break;
+        }
+        used += (size_t)n;
+    }
+}
+
 static void apply_maneuver_update(struct pn_session *session, const unsigned char *body, int length)
 {
     struct pn_maneuver *maneuver = 0;
@@ -244,6 +306,7 @@ static void apply_maneuver_update(struct pn_session *session, const unsigned cha
             break;
         }
     }
+    describe_parameters(maneuver->params, sizeof maneuver->params, body, length);
 }
 
 static const unsigned char *find_parameter(const unsigned char *body, int length, unsigned wanted, int *size);
@@ -499,6 +562,29 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
         snprintf(hint->distance, sizeof hint->distance, "%s", session->distance);
         hint->unit = g_units[session->unit];
         snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
+        return 1;
+    }
+    return 0;
+}
+
+int pn_unknown_maneuver(const struct pn_session *session, int *type, char *out, size_t capacity)
+{
+    struct pn_hint hint;
+    int i;
+    if (!pn_hint(session, &hint))
+        return 0;
+    for (i = 0; i < PN_MANEUVERS; i++) {
+        const struct pn_maneuver *maneuver = &session->maneuvers[i];
+        char angle_text[16] = "-";
+        if (!maneuver->used || maneuver->index != session->current)
+            continue;
+        if (pn_arrow_known(maneuver->type))
+            return 0;
+        if (maneuver->has_angle)
+            snprintf(angle_text, sizeof angle_text, "%d", maneuver->exit_angle);
+        *type = maneuver->type;
+        snprintf(out, capacity, "type=%d (%s) angle=%s params=%s", maneuver->type, pn_maneuver_name(maneuver->type),
+                 angle_text, maneuver->params[0] ? maneuver->params : "-");
         return 1;
     }
     return 0;

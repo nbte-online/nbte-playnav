@@ -13,6 +13,7 @@
 
 Run: python3 tools/test.py PlayNav
 """
+import base64
 import gzip
 import json
 import os
@@ -691,6 +692,61 @@ class Daemon(unittest.TestCase):
         self.wait(lambda: len(self.sent()) == 1, "no arrow from the phone")
         time.sleep(0.5)
         self.assertFalse(os.path.exists(os.path.join(self.state, "waze")))
+
+    def start_in_plugins(self, diag, **conf):
+        """Like start, with PlayNav in a plugins folder of its own: <dir>/plugins/PlayNav, Diag next to it or not."""
+        plugins = os.path.join(self.dir, "plugins")
+        own = os.path.join(plugins, "PlayNav")
+        os.makedirs(own)
+        if diag:
+            os.makedirs(os.path.join(plugins, "Diag"))
+            with open(os.path.join(plugins, "Diag", "nbtapp.ini"), "w") as out:
+                out.write("title=Diag\naudience=admin\n")
+        conf.setdefault("sink", self.sink)
+        conf.setdefault("record_dir", os.path.join(self.dir, "record"))
+        with open(os.path.join(own, "playnav.conf"), "w") as out:
+            out.write("".join("%s=%s\n" % item for item in conf.items()))
+        self.process = subprocess.Popen([BIN["daemon"], "serve", "--state", self.state, "--dir", own])
+
+    def off_ramp(self):
+        """ManeuverUpdate of maneuver 3: an off-ramp (type 8), with the road after it."""
+        return iap2.control_message(iap2.MANEUVER_UPDATE, [(iap2.MANEUVER_INDEX, (3).to_bytes(2, "big")),
+                                                           (iap2.MANEUVER_TYPE, bytes([8])),
+                                                           (4, "Secret Street".encode() + b"\0")])
+
+    def test_a_maneuver_without_its_own_arrow_is_recorded_once_with_a_frame(self):
+        frame = os.path.join(self.dir, "frame.ppm")
+        with gzip.open(os.path.join(APP, "tests", "waze", "l0_roundabout_exit2.ppm.gz"), "rb") as source, \
+                open(frame, "wb") as out:
+            out.write(source.read())
+        self.start_in_plugins(True, target="cluster", waze_frame=frame)
+        self.feed(packets(self.off_ramp(), route_update(3, 1, source=("Maps", 1))))
+        record = os.path.join(self.dir, "record", "maneuvers.log")
+        self.wait(lambda: os.path.exists(record), "no record of the off-ramp")
+        self.feed(packets(maneuver_update(4, 2), route_update(4, 1), self.off_ramp(), route_update(3, 1)))
+        picture = os.path.join(self.state, "unknown-1.txt")
+        self.wait(lambda: os.path.exists(picture), "no frame with the record")
+        time.sleep(0.6)
+        with open(record) as source:
+            lines = source.read().splitlines()
+        self.assertEqual(len(lines), 1, lines)                             # once per type; the right turn is known
+        self.assertRegex(lines[0], r"^\d+ type=8 \(off ramp\) angle=- params=3=8 4:14b drawn=straight "
+                                   r"distance=300m lanes=- source=Maps$")
+        self.assertNotIn("Secret", lines[0])                              # road names say where the car is
+        with open(picture) as source:
+            note = source.readline()
+            data = base64.b64decode(source.read())
+        self.assertTrue(note.startswith("# PlayNav: a CarPlay frame"))
+        self.assertTrue(data.startswith(b"P6\n480 180\n255\n"), data[:20])
+        self.assertEqual(len(data), len(b"P6\n480 180\n255\n") + 480 * 180 * 3)
+
+    def test_nothing_is_recorded_without_diag(self):
+        self.start_in_plugins(False, target="cluster")
+        self.feed(packets(self.off_ramp(), route_update(3, 1, source=("Maps", 1))))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow for the off-ramp")
+        time.sleep(0.6)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "record")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "unknown-1.txt")))
 
     def test_cluster_only_leaves_the_hud_alone(self):
         self.start(target="cluster")
