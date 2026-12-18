@@ -1,0 +1,12 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.2",
+  "sha256": "91939cfcb4b18af8e955a71d76c19a988765f29077c781adc35498bb41bb67ad",
+  "bytes": 236646,
+  "files": 10,
+  "released": "2026-12-18",
+  "notes": [
+    "On a 6WA cluster the tachometer steps aside, so the arrow no longer covers its bar; the Waze reader starts again (it failed silently and kept the unit busy)"
+  ],
+  "requires": []
+}

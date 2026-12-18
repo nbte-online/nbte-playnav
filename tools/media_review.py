@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """media_review - the whole media list path in the emulator, on one picture.
 
-Emulator only. Restarts the PlayNav daemon in the guest with media=on, appends now playing updates of a phone
+Emulator only. Restarts PlayNav and sets the runtime media flag, appends now playing updates of a phone
 walking through a play queue to the daemon's stream file, and after each one keeps what the display shows: the
 daemon decodes the update and runs hudsend, which hosts FBlock 0xCA and sends the list to the cluster. The daemon
 is put back to its default (media off) afterwards.
@@ -52,8 +52,8 @@ def main(argv):
     display = argv[argv.index("--display") + 1] if "--display" in argv else "hud"
     pictures = []
     with tempfile.TemporaryDirectory(dir=work) as scratch:
-        put(scratch, b"media=on\n", PLUGIN + "/playnav.conf")
         restart_daemon()
+        put(scratch, b"", STATE + "/media")
         try:
             for sequence, row in enumerate(ORDER):
                 title, artist = iap2.DEMO_QUEUE[row]
@@ -65,7 +65,7 @@ def main(argv):
                 pictures.append((width, height, pixels))
                 print("%2d  %s" % (sequence + 1, title))
         finally:
-            guest.ssh("rm -f %s/playnav.conf %s/chunk %s/media" % (PLUGIN, STATE, STATE), capture=True)
+            guest.ssh("rm -f %s/chunk %s/media" % (STATE, STATE), capture=True)
             restart_daemon()                                                # stopping also clears the list
     if golden:
         tiles.check(screens.column(pictures), golden, out)

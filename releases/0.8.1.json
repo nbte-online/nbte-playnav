@@ -1,0 +1,12 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.1",
+  "sha256": "1a464be34d9ddb93b65a85145d3ffacc5c613364eb6157180a3dab5e8fb5f58b",
+  "bytes": 236266,
+  "files": 10,
+  "released": "2026-12-16",
+  "notes": [
+    "Hook log with millisecond stamps, to find the CarPlay start delay"
+  ],
+  "requires": []
+}

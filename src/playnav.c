@@ -16,7 +16,7 @@
  *                                                         daemon starts it for the record, below)
  *   playnav-qnx hook-on | hook-off | hook-status [--state DIR] [--dir PLUGIN_DIR]     the iAP2 hook, see below
  *
- * PLUGIN_DIR holds hudsend and the optional playnav.conf (key=value):
+ * PLUGIN_DIR holds hudsend. Optional /var/opt/playnav/playnav.conf (key=value):
  *   target=auto | both | cluster | hud | 6wa   which displays (nbte.nav profiles); default auto: the displays
  *                                         that answer (see detect_displays), kept in <state>/displays
  *   stale_s=60                            hide the hint after this long without route guidance from the phone
@@ -54,7 +54,7 @@
  *   off    exists = hints are switched off (the screen's button creates and removes it)
  *   hook-flip  exists = turn the iAP2 hook over once: the daemon removes it and turns the hook on when it is off,
  *          off when it is on (like hook-on / hook-off; the link is in RAM). No button since 0.5.3: hook=auto
- *   media  exists = the media list is switched on (the screen's second button; media=on creates it at start)
+ *   media  exists = the media list is switched on (the screen's second button; media=on sets the initial default)
  *   hud    exists = a hint is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
  *   yield  exists = the BMW navigation guides on the cluster: PlayNav hides its hint and stays out until it is
  *          gone (whatever knows the BMW navigation state creates it; PlayNav only reads it)
@@ -83,7 +83,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.0"
+#define PN_VERSION "0.8.2"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
@@ -235,11 +235,53 @@ static void trim(char *s)
         memmove(s, s + i, (size_t)(n - i + 1));
 }
 
+static char owner_dir[200] = "/var/opt/playnav";
+
+/* Copy across filesystems, publishing only a complete file. Keep the original as a fallback. */
+static void config_path(char *path, size_t cap)
+{
+    char old[260], tmp[260], buf[1024];
+    int src, dst, n = -1;
+    snprintf(path, cap, "%s/playnav.conf", owner_dir);
+    if (access(path, 0) == 0) return;
+    snprintf(old, sizeof old, "%s/playnav.conf", g_dir);
+    src = open(old, O_RDONLY);
+    if (src < 0) return;
+    mkdir(owner_dir, 0775);
+    snprintf(tmp, sizeof tmp, "%s/playnav.tmp.%d", owner_dir, (int)getpid());
+    dst = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    if (dst >= 0) {
+        while ((n = (int)read(src, buf, sizeof buf)) > 0)
+            if (write(dst, buf, (size_t)n) != n) break;
+        if (close(dst) != 0) n = -1;
+    }
+    close(src);
+    if (access(path, 0) == 0 || n != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        if (access(path, 0) != 0) snprintf(path, cap, "%s", old);
+    }
+}
+
+static void restore_switch(const char *name, int initial)
+{
+    char saved[240], mirror[200], value[4];
+    snprintf(saved, sizeof saved, "%s/%s", owner_dir, name);
+    path_in_state(mirror, sizeof mirror, name);
+    if (read_small(saved, value, sizeof value) > 0) {
+        if (value[0] == '0') {
+            unlink(mirror);
+            return;
+        }
+        initial = value[0] == '1';
+    }
+    if (initial) write_whole(mirror, "");
+}
+
 static void load_config(void)
 {
     char path[260], text[1024], probe[1][PN_ARG_BYTES];
     char *line = text;
-    snprintf(path, sizeof path, "%s/playnav.conf", g_dir);
+    config_path(path, sizeof path);
     if (read_small(path, text, sizeof text) < 0)
         return;
     while (line && *line) {
@@ -602,7 +644,8 @@ static int same_hint(const struct pn_hint *a, const struct pn_hint *b)
  * set before the first hint goes out, removed after the hint is hidden. "share" (the 6WB HUD, our digits off): the
  * tachometer may keep a thin rpm strip at the top of the picture; "full": it leaves the HUD to us. The tachometer
  * answers with its state file "yielded" (the rows it kept) once its last frame has reached the HUD; we wait for that
- * (2 s at most) instead of a fixed pause. A target without the HUD (cluster, 6wa) leaves it alone. */
+ * (2 s at most) instead of a fixed pause. The 6WA (one picture for
+ * arrow and bar) gets "full"; the 6WB cluster alone leaves the tachometer alone. */
 #define HUDTACH_DIR "/dev/shmem/hudtach"
 static void hud_claim(int on)
 {
@@ -614,9 +657,10 @@ static void hud_claim(int on)
         pn_hud_top = 0;
         return;
     }
-    if (strcmp(g_target, "both") && strcmp(g_target, "hud"))
+    /* the 6WA: the tachometer draws its bar and digits in the same picture as our arrow, so it steps aside too */
+    if (strcmp(g_target, "both") && strcmp(g_target, "hud") && strcmp(g_target, "6wa"))
         return;
-    share = !pn_layout.digits;
+    share = !pn_layout.digits && strcmp(g_target, "6wa");
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         if (write(fd, share ? "share\n" : "full\n", share ? 6 : 5) < 0)
@@ -1283,13 +1327,19 @@ static int spawn_self(char *word)
 static void waze_child(int wanted)
 {
     static char word[] = "waze";
+    static time_t retry_at;
     if (g_waze_pid && waitpid(g_waze_pid, 0, WAIT_NOHANG) == g_waze_pid) {
         log_line("waze: reader %d ended", g_waze_pid);
         g_waze_pid = 0;
     }
-    if (wanted && !g_waze_pid) {
+    if (wanted && !g_waze_pid && time(0) >= retry_at) {
         g_waze_pid = spawn_self(word);
-        log_line("waze: reader %d started", g_waze_pid);
+        if (g_waze_pid)
+            log_line("waze: reader %d started", g_waze_pid);
+        else {                                   /* not every turn of the loop: that is a busy head unit */
+            log_line("waze: reader did not start (%s), again in 30 s", g_self);
+            retry_at = time(0) + 30;
+        }
     } else if (!wanted && g_waze_pid) {
         kill(g_waze_pid, SIGNAL_TERMINATE);
         waitpid(g_waze_pid, 0, 0);
@@ -1446,10 +1496,8 @@ static int cmd_serve(void)
     hud_claim(0);                    /* left over from a run that did not end cleanly */
     pn_session_init(&g_session);
     skip_old_stream();
-    if (g_media) {
-        path_in_state(path, sizeof path, "media");
-        write_whole(path, "");
-    }
+    restore_switch("off", 0);
+    restore_switch("media", g_media);
     signal(SIGNAL_TERMINATE, on_terminate);
     log_line("playnav " PN_VERSION " start: target=%s stale_s=%ld grace_s=%ld wait_s=%ld lanes=%s media=%s "
              "session_process=%s%s", g_auto ? "auto" : g_target, g_stale_s, g_grace_s, g_wait_s, g_lanes ? "on" : "off",
@@ -1555,7 +1603,13 @@ int main(int argc, char **argv)
             return 64;
         }
     }
-    snprintf(g_self, sizeof g_self, "%s", argv[0]);
+    if (strcmp(g_state, "/dev/shmem/playnav"))
+        snprintf(owner_dir, sizeof owner_dir, "%s/owner", g_state);
+    /* the plugin starts us as plain "playnav-qnx": spawn() needs the path, so take it from --dir */
+    if (strchr(argv[0], '/'))
+        snprintf(g_self, sizeof g_self, "%s", argv[0]);
+    else
+        snprintf(g_self, sizeof g_self, "%s/playnav-qnx", g_dir);
     if (!strcmp(command, "serve"))
         return cmd_serve();
     if (!strcmp(command, "waze"))

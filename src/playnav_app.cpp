@@ -27,7 +27,7 @@
 #include "nbte_pad.hpp"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.8.0"
+#define PN_APP_VERSION "0.8.2"
 
 namespace {
 
@@ -55,7 +55,7 @@ bmw::PluginApp* g_app;
 bmw::PluginApp* g_live;
 void* g_vtbl[2 + bmw::kVtblSlots];
 char g_server[256];
-char g_dir[200];                                // the plugin folder: daemon, hudsend, playnav.conf
+char g_dir[200];                                // the plugin folder: daemon and hudsend
 bool g_polling;
 unsigned g_polls = kMaxPolls;                    // idle until the screen is focused
 char g_shown[1024];
@@ -376,14 +376,29 @@ bool onOtherFocus(void*, const bmw::Parcel&) { setPreview(0); return true; }
 
 // ---- handlers -----------------------------------------------------------------------------------------------
 // The daemon looks for its switch files in the state folder five times a second.
-// Removes the file or, when there was none, creates it; true when it exists afterwards.
+// Save explicit zeroes too: a media=on default must not undo the owner's choice.
 bool flipSwitch(const char* name) {
-    char path[128];
+    char path[128], saved[128], tmp[136];
+    mkdir(kStateDir, 0777);
+    mkdir(kLayoutDir, 0775);
     statePath(path, sizeof path, name);
-    if (unlink(path) == 0) return false;
-    int fd = open(path, O_WRONLY | O_CREAT, 0666);
-    if (fd >= 0) close(fd);
-    return true;
+    snprintf(saved, sizeof saved, "%s/%s", kLayoutDir, name);
+    snprintf(tmp, sizeof tmp, "%s.tmp", saved);
+    bool enable = access(path, F_OK) != 0;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    bool ok = fd >= 0 && write(fd, enable ? "1" : "0", 1) == 1;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, saved) != 0) {
+        unlink(tmp);
+        alog("cannot save %s", saved);
+        return !enable;
+    }
+    if (!enable) unlink(path);
+    else {
+        fd = open(path, O_WRONLY | O_CREAT, 0666);
+        if (fd >= 0) close(fd);
+    }
+    return access(path, F_OK) == 0;
 }
 // Hints on / off: the file "off".
 bool onToggle(void*, const bmw::Parcel&) {

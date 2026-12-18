@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.0",
+  "sha256": "1532dd787714799933cbe7f67e28cfea0d0a9835e66ceb42aa84988da9865072",
+  "bytes": 235914,
+  "files": 10,
+  "released": "2026-12-16",
+  "notes": [
+    "CarPlay route tile",
+    "Owner settings kept across restarts and updates"
+  ],
+  "requires": []
+}

@@ -621,6 +621,27 @@ class Daemon(unittest.TestCase):
             time.sleep(0.05)
         self.fail("%s; sent %r, screen %r" % (what, self.sent(), self.screen()))
 
+    def test_owner_settings_survive_empty_runtime_and_changed_plugin(self):
+        self.start(media="on")
+        self.wait(self.screen, "first start")
+        self.process.terminate()
+        self.process.wait(timeout=5)
+        owner = os.path.join(self.state, "owner")
+        config = os.path.join(owner, "playnav.conf")
+        with open(config) as source:
+            original = source.read()
+        for name, value in (("off", "1"), ("media", "0")):
+            with open(os.path.join(owner, name), "w") as out:
+                out.write(value)
+        os.unlink(os.path.join(self.state, "screen.txt"))
+        os.unlink(os.path.join(self.state, "media"))
+        self.start(media="on", target="hud")
+        self.wait(self.screen, "restart")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "off")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "media")))
+        with open(config) as source:
+            self.assertEqual(source.read(), original)
+
     def test_route_becomes_arrow_then_distance_then_hide(self):
         self.start(target="both")
         steps = list(nav.DEMO_ROUTE)

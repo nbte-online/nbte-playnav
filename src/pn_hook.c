@@ -162,16 +162,41 @@ static int open_append(const char *path)
     return fd;
 }
 
+#ifdef QNX_TARGET
+struct hook_timespec { long tv_sec; long tv_nsec; };
+int clock_gettime(int clock, struct hook_timespec *out);   /* QNX libc; CLOCK_MONOTONIC is 2 there */
+#define HOOK_MONOTONIC 2
+#else
+#include <time.h>
+#define hook_timespec timespec
+#define HOOK_MONOTONIC CLOCK_MONOTONIC
+#endif
+
+static long monotonic_ms(void)
+{
+    struct hook_timespec now;
+    if (clock_gettime(HOOK_MONOTONIC, &now) != 0)
+        return 0;
+    return (long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 static void hook_log(const char *format, ...)
 {
     char line[200];
     va_list ap;
-    int n, fd, saved = hook_errno;
+    int n, k, fd, saved = hook_errno;
+    static long first_ms = -1;
+    long ms = monotonic_ms();
+    if (first_ms < 0)
+        first_ms = ms;
+    ms -= first_ms;                         /* milliseconds since the hook's first line: where the start waits */
+    k = snprintf(line, sizeof line, "+%ld.%03ld ", ms / 1000, ms % 1000);
     va_start(ap, format);
-    n = vsnprintf(line, sizeof line - 1, format, ap);
+    n = vsnprintf(line + k, sizeof line - 1 - k, format, ap);
     va_end(ap);
     if (n < 0)
         return;
+    n += k;
     if (n > (int)sizeof line - 2)
         n = (int)sizeof line - 2;
     line[n++] = '\n';

@@ -98,16 +98,22 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
   PlayNav notes that at the probe (`playnav.log`: "the display takes transmission type 4 only") and passes `-x 4`
   from then on.
 
-`playnav.conf` next to the plugin (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
+PlayNav stores the Hints and Media list choices in `/var/opt/playnav/off` and `/var/opt/playnav/media`
+(1 or 0). The daemon restores the RAM flags at startup. These choices and the HUD layout survive HMI restarts,
+reboots and plugin updates. On startup, PlayNav copies an existing plugin configuration if the saved file is missing.
+Start the updated app once before replacing the plugin folder again.
+
+`/var/opt/playnav/playnav.conf` (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),
 `grace_s=8`, `wait_s=3`, `lanes=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
-`/proc/<pid>/exefile`), `media=on|off` (media list on at start; off by default), `hook=auto|off` (the iAP2 hook;
+`/proc/<pid>/exefile`), `media=on|off` (initial choice until changed on screen, default off), `hook=auto|off` (the
+iAP2 hook;
 auto = follows the Hints switch, the default; `on` is read as auto), `sink=FILE` (tests: append the hudsend arguments to a
 file instead of running it; `target=auto` then still asks a fake `hudsend` next to the plugin, without one it
 means `both`).
 State in `/dev/shmem/playnav/` (RAM): `stream`, `screen.txt`, `playnav.log`, `hook.log` (the hook's log), `hook/`
 (the wrapper and the copy of `mm-ipod`), `playnav.pid`, the `off` (hints off)
-and `media` (media list on) switches, `yield` (exists = the BMW navigation guides: PlayNav stays out; whatever knows
+and `media` (media list on) mirrors, `yield` (exists = the BMW navigation guides: PlayNav stays out; whatever knows
 that state creates it); `hud` exists while a hint is on the HUD (0.2.1: the `apps/hudtach` tachometer
 gives way then; the `cluster` and `6wa` targets do not set it; 0.6.0: it holds `share` while our own digits are off,
 the tachometer keeps a thin rpm strip at the top of the 6WB HUD picture, and the arrow, roundabout and camera are drawn

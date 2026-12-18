@@ -193,8 +193,42 @@ inline void deckReadNav(char* nav, int cap) {
 /* The renderer is asked to draw: the list really has the focus. The aa_nav of the last window is taken as seen, so
  * only what the daemon writes for this one moves the HMI. hmiRow: the row the HMI list is on (it keeps it when Back
  * comes from an app); the window opens on the same row, so the knob reaches every row of both. */
+/* The HMI's language as a code for deck-qnx and addapps (their texts, apps/deck/src/aa_lang.h): hmiplugin's
+ * ResourceManager, getLanguage at vtable +0xc (HMI language numbers: 17 Russian). Unknown -> "en". */
+inline int hmiLanguageNumber() {
+    typedef void* (*GetRm)();
+    typedef int (*GetLang)(void*);
+    static GetRm get;
+    if (!get) {                                  // weak in HmiMain3D's dynsym: RTLD_DEFAULT misses it on QNX 6.5
+        const char* name = "_ZN9hmiplugin18getResourceManagerEv";
+        void* self = dlopen(0, QM_RTLD_NOW);
+        get = reinterpret_cast<GetRm>(self ? dlsym(self, name) : 0);
+        if (!get) get = reinterpret_cast<GetRm>(dlsym(QM_RTLD_DEFAULT, name));
+        if (!get) return -1;
+    }
+    void* holder = get ? get() : 0;
+    void* rm = holder ? *reinterpret_cast<void**>(static_cast<char*>(holder) + 8) : 0;
+    void** vtbl = rm ? *reinterpret_cast<void***>(rm) : 0;
+    return vtbl && vtbl[3] ? reinterpret_cast<GetLang>(vtbl[3])(rm) : -1;
+}
+
+inline const char* hmiLanguage() {
+    switch (hmiLanguageNumber()) {
+    case 1: return "de";
+    case 17: return "ru";
+    default: return "en";
+    }
+}
+
+inline void deckWriteLanguage() {
+    static const char* last;
+    const char* code = hmiLanguage();
+    if (code != last && deckWrite("hmi_lang", code)) last = code;
+}
+
 inline void deckOpen(DeckWindow& w, int hmiRow = 0) {
     if (w.open) return;
+    deckWriteLanguage();
     w.open = true;
     w.level = 0;
     deckReadNav(w.nav, sizeof w.nav);
