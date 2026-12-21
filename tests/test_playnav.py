@@ -167,6 +167,24 @@ class Decoder(unittest.TestCase):
             data = stream(*args)
             self.assertEqual(core("decode", len(data), stdin=data).strip(), expected, args)
 
+    def test_street_falls_back_to_the_description_then_the_current_road(self):
+        def decode(road=None, description=None, current=None):
+            turn = [(1, bytes([0, 3])), (3, bytes([2]))]
+            if road is not None:
+                turn.append((4, road.encode() + b"\0"))
+            if description is not None:
+                turn.append((2, description.encode() + b"\0"))
+            route = [(11, b"150\0"), (12, bytes([2])), (13, bytes([0, 3]))]
+            if current is not None:
+                route.append((3, current.encode() + b"\0"))
+            data = (iap2.link_packet(iap2.control_message(0x5202, turn), 1)
+                    + iap2.link_packet(iap2.control_message(0x5201, route), 2))
+            return core("decode", len(data), stdin=data).strip()
+        self.assertEqual(decode("Main St", "Turn right", "High St"), "right 150 m|Main St")
+        self.assertEqual(decode("", "Turn right", "High St"), "right 150 m|Turn right")
+        self.assertEqual(decode(None, None, "High St"), "right 150 m|High St")
+        self.assertEqual(decode(), "right 150 m|")
+
     def test_roundabout_exit_number_and_angle(self):
         # (type, angle) -> what decode prints: RoundaboutExit1..19 are types 28..46; without an angle the arrow's
         cases = [((28, 90), "right@1:90"), ((29, 0), "straight@2:0"), ((30, -90), "left@3:-90"),
@@ -249,6 +267,16 @@ class Route(unittest.TestCase):
         self.assertEqual(self.route(lanes, route_update(None, lane_index=7, lanes_showing=0)), "gap 1 -")
         self.assertEqual(self.route(lanes, route_update(None, lane_index=9)), "gap 1 -")
 
+    def test_a_row_hidden_before_the_turn_stays_until_the_maneuver_changes(self):
+        lanes = lane_guidance(7, lane_information(0, 2, (0,), 0), lane_information(1, 1, (90,)))
+        shown = [maneuver_update(3, 2), lanes, route_update(3, lane_index=7)]
+        self.assertEqual(self.route(*shown), "hint 1 2/0/0;1/x/90")
+        self.assertEqual(self.route(*shown, route_update(3, lane_index=7, lanes_showing=0)), "hint 1 2/0/0;1/x/90")
+        self.assertEqual(self.route(*shown, maneuver_update(4, 1), route_update(4, lanes_showing=0)), "hint 1 -")
+        self.assertEqual(self.route(*shown, route_update(None, lanes_showing=0)), "gap 1 -")
+        self.assertEqual(self.route(maneuver_update(3, 2), lanes, route_update(3, lane_index=7, lanes_showing=0)),
+                         "hint 1 -")
+
     def test_a_lane_set_sent_again_replaces_the_old(self):
         first = lane_guidance(1, lane_information(0, 1), lane_information(1, 1))
         again = lane_guidance(1, lane_information(0, 2, (10,)))
@@ -325,6 +353,22 @@ class Messages(unittest.TestCase):
                 self.assertEqual(core("show", target, 2, distance, unit).strip(),
                                  arguments_of(nav.show_messages("right", distance, unit, target)),
                                  (target, distance, unit))
+
+    def test_6wb_spells_what_it_has_no_letters_for(self):
+        """The 6WB text is ISO-8859-15: Cyrillic is transliterated (Ukrainian national, word-start forms), marks
+        outside Latin-9 are dropped, typographic quotes and dashes become ASCII, the rest is left out: never '?'."""
+        self.assertEqual(len(nav._LATIN_A), 128)
+        for text, spelled in (("вул. Шевченка", "vul. Shevchenka"), ("Київ", "Kyiv"),
+                              ("Європейська", "Yevropeiska"), ("Яр Участь", "Yar Uchast"),
+                              ("Під\u2019їзд", "Pid'izd"), ("Мар\u02bcяна", "Mariana"),
+                              ("Łódź \u2013 Česká", "Lódz - Ceská"), ("Straße €", "Straße €"),
+                              ("\U0001F697 \u0661A\u00a4", " A"), ("a?b", "a?b")):
+            self.assertEqual(nav.latin_text(text), spelled, text)
+        for target in nav.TARGETS:
+            for unit in ("км", "Шщейяговашщейяговашщейя",
+                         "a\u0007b\u007f", "\u2018x\u2019 \u201ey\u201c"):
+                self.assertEqual(core("show", target, 2, "1,5", unit).strip(),
+                                 arguments_of(nav.show_messages("right", "1,5", unit, target)), (target, unit))
 
     def test_show_equals_nbte_nav(self):
         for target in nav.TARGETS:
@@ -1106,7 +1150,10 @@ class Daemon(unittest.TestCase):
         self.link(lane_guidance(1, lane_information(0, 2), lane_information(1, 2, (90,))))     # the row changes
         self.wait(lambda: len(self.sent()) == 3, "no new lane row")
         self.assertEqual(self.sent()[2], lane_words("both", [(2, 0), (2, 90)], shown=(0x24, 1)))
-        self.link(route_update(1, distance="150", lane_index=1, lanes_showing=0))
+        self.link(route_update(1, distance="150", lane_index=1, lanes_showing=0))   # hidden before the turn: kept
+        time.sleep(1.0)
+        self.assertEqual(len(self.sent()), 3, "the row went before the turn")
+        self.link(maneuver_update(2, 2), route_update(2, distance="150", lanes_showing=0))  # the turn passed
         self.wait(lambda: self.sent()[3:] == [lane_words("both", [], shown=(0x23, 1))], "the row did not go")
         self.process.send_signal(signal.SIGTERM)
         self.assertEqual(self.process.wait(timeout=5), 0)

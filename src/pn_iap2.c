@@ -11,6 +11,7 @@
 
 /* RouteGuidanceUpdate parameters */
 #define ROUTE_STATE               1
+#define CURRENT_ROAD_NAME         3
 #define LANE_GUIDANCE_INDEX       16
 #define LANE_GUIDANCE_SHOWING     18
 #define DISTANCE_TO_MANEUVER_TEXT 11
@@ -20,6 +21,7 @@
 #define SOURCE_SUPPORTS_GUIDANCE  20
 /* ManeuverUpdate parameters */
 #define MANEUVER_INDEX 1
+#define MANEUVER_DESCRIPTION 2
 #define MANEUVER_TYPE  3
 #define ROAD_AFTER     4
 #define BETWEEN_TEXT   6           /* distance from the maneuver before, display string */
@@ -154,6 +156,7 @@ static void forget_route(struct pn_session *session)
     session->have_list = 0;
     session->unit = -1;
     session->distance[0] = 0;
+    session->current_road[0] = 0;
     memset(session->maneuvers, 0, sizeof session->maneuvers);
     session->next_slot = 0;
     session->route_seen = 0;
@@ -162,6 +165,7 @@ static void forget_route(struct pn_session *session)
     session->lane_showing = 1;
     memset(session->lane_sets, 0, sizeof session->lane_sets);
     session->next_lane_set = 0;
+    session->has_held = 0;
     session->source_name[0] = 0;
     session->source_guides = -1;
 }
@@ -217,6 +221,33 @@ static int parameters_fit(const unsigned char *body, int length)
     return 1;
 }
 
+/* The row the phone shows now, else 0. */
+static const struct pn_lane_set *lanes_shown(const struct pn_session *session)
+{
+    int i;
+    if (!session->has_lane_index || !session->lane_showing)
+        return 0;
+    for (i = 0; i < PN_LANE_SETS; i++)
+        if (session->lane_sets[i].used && session->lane_sets[i].index == session->lane_index
+                && session->lane_sets[i].count > 0)
+            return &session->lane_sets[i];
+    return 0;
+}
+
+/* After every route or lane message: the row shown now is kept for its maneuver; a new current maneuver (the turn
+ * passed, or a reroute) or no maneuver list drops it. */
+static void hold_lanes(struct pn_session *session)
+{
+    const struct pn_lane_set *shown = lanes_shown(session);
+    if (shown && session->have_list) {
+        session->held = *shown;
+        session->held_for = session->current;
+        session->has_held = 1;
+    } else if (!session->have_list || session->held_for != session->current) {
+        session->has_held = 0;
+    }
+}
+
 static void apply_route_update(struct pn_session *session, const unsigned char *body, int length)
 {
     int at;
@@ -234,6 +265,9 @@ static void apply_route_update(struct pn_session *session, const unsigned char *
             break;
         case LANE_GUIDANCE_SHOWING:
             session->lane_showing = number(data, size) != 0;
+            break;
+        case CURRENT_ROAD_NAME:
+            text(session->current_road, sizeof session->current_road, data, size);
             break;
         case DISTANCE_TO_MANEUVER_TEXT:
             text(session->distance, sizeof session->distance, data, size);
@@ -309,6 +343,9 @@ static void apply_maneuver_update(struct pn_session *session, const unsigned cha
             break;
         case ROAD_AFTER:
             text(maneuver->road, sizeof maneuver->road, data, size);
+            break;
+        case MANEUVER_DESCRIPTION:
+            text(maneuver->description, sizeof maneuver->description, data, size);
             break;
         case BETWEEN_TEXT:
             text(maneuver->between, sizeof maneuver->between, data, size);
@@ -502,6 +539,7 @@ static void take_packet(struct pn_session *session, unsigned control, const unsi
         return;
     } else
         return;
+    hold_lanes(session);
     session->guidance_messages++;
 }
 
@@ -613,7 +651,10 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
     hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);
     snprintf(hint->distance, sizeof hint->distance, "%s", distance);
     hint->unit = g_units[unit];
-    snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
+    /* The street: the road after the maneuver; without one the phone's sentence for the maneuver, then the road the
+     * car is on (last, as it is not where a turn leads). */
+    snprintf(hint->road, sizeof hint->road, "%s", maneuver->road[0] ? maneuver->road
+             : maneuver->description[0] ? maneuver->description : session->current_road);
     return 1;
 }
 
@@ -662,16 +703,13 @@ int pn_why(const struct pn_session *session)
 
 int pn_lanes(const struct pn_session *session, struct pn_lane_set *lanes)
 {
-    int i;
-    if (!session->has_lane_index || !session->lane_showing)
+    const struct pn_lane_set *shown = lanes_shown(session);
+    if (!shown && session->has_held && session->have_list && session->held_for == session->current)
+        shown = &session->held;
+    if (!shown)
         return 0;
-    for (i = 0; i < PN_LANE_SETS; i++)
-        if (session->lane_sets[i].used && session->lane_sets[i].index == session->lane_index
-                && session->lane_sets[i].count > 0) {
-            *lanes = session->lane_sets[i];
-            return 1;
-        }
-    return 0;
+    *lanes = *shown;
+    return 1;
 }
 
 int pn_track(const struct pn_session *session, struct pn_track *track)

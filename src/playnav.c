@@ -86,7 +86,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.4"
+#define PN_VERSION "0.8.5"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */

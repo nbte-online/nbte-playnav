@@ -65,14 +65,69 @@ TEXT_LIMIT = 32    # TextareaSetText characters
 FILLED = 3         # ImageAddPolygon style
 
 
-def _latin9(value):
-    """Encoding 01: ISO-8859-15 + NUL."""
-    return b"\x01" + value.encode("iso8859_15", "replace") + b"\x00"
+# Cyrillic U+0410..U+044F, Ukrainian national transliteration (2010); the word-start forms are in _CYRILLIC_START
+_CYRILLIC = ["a", "b", "v", "h", "d", "e", "zh", "z", "y", "i", "k", "l", "m", "n", "o", "p",
+             "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "iu", "ia"]
+_CYRILLIC_START = {9: "y", 30: "yu", 31: "ya"}                      # Й Ю Я
+_CYRILLIC_MORE = {0x404: ("ie", "ye"), 0x454: ("ie", "ye"), 0x406: ("i", "i"), 0x456: ("i", "i"),
+                  0x407: ("i", "yi"), 0x457: ("i", "yi"), 0x401: ("io", "yo"), 0x451: ("io", "yo"),
+                  0x490: ("g", "g"), 0x491: ("g", "g")}               # (inside a word, at its start)
+# Latin Extended-A U+0100..U+017F without its marks
+_LATIN_A = ("AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOo"
+            "OoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs")
+_APOSTROPHES = ("'", "\u2019", "\u02bc")
 
 
-def _utf16(value):
+def _latin_letter(c, word_start):
+    """ISO-8859-15 spelling of one character: itself, else without its marks, Cyrillic transliterated, typographic
+    quotes and dashes as ASCII, else nothing (never '?'). Twin of latin_text() in apps/playnav/src/pn_nav.c."""
+    code = ord(c)
+    if code < 0x80 or code >= 0xA0:
+        try:
+            c.encode("iso8859_15")
+            return c
+        except UnicodeEncodeError:
+            pass
+    if 0x100 <= code < 0x180:
+        return _LATIN_A[code - 0x100]
+    if code in (0x2018, 0x2019):
+        return "'"
+    if code in (0x201C, 0x201D, 0x201E):
+        return '"'
+    if code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2212):
+        return "-"
+    if 0x410 <= code < 0x450:
+        k = (code - 0x410) % 32
+        spelled = _CYRILLIC_START[k] if word_start and k in _CYRILLIC_START else _CYRILLIC[k]
+    elif code in _CYRILLIC_MORE:
+        spelled = _CYRILLIC_MORE[code][1 if word_start else 0]
+    else:
+        return ""                                   # the Ukrainian apostrophe U+02BC among them
+    upper = 0x400 <= code < 0x430 or code == 0x490
+    return spelled[:1].upper() + spelled[1:] if upper else spelled
+
+
+def _letter(c):
+    return "A" <= c <= "Z" or "a" <= c <= "z" or ord(c) >= 0xC0
+
+
+def latin_text(value):
+    """What the 6WB shows of a text: the ISO-8859-15 spelling of every character (see _latin_letter)."""
+    out, before = [], " "
+    for c in value:
+        out.append(_latin_letter(c, not _letter(before) and before not in _APOSTROPHES))
+        before = c
+    return "".join(out)
+
+
+def _latin9(value, limit=TEXT_LIMIT):
+    """Encoding 01: ISO-8859-15 + NUL, at most limit characters of the spelling."""
+    return b"\x01" + latin_text(value)[:limit].encode("iso8859_15") + b"\x00"
+
+
+def _utf16(value, limit=TEXT_LIMIT):
     """Encoding 00: UTF-16BE + 00 00."""
-    return b"\x00" + value.encode("utf-16-be") + b"\x00\x00"
+    return b"\x00" + value[:limit].encode("utf-16-be") + b"\x00\x00"
 
 
 def _scale(factor, dx=0.0, dy=0.0, ox=0.0, oy=0.0):
@@ -109,9 +164,11 @@ class Profile:
     emulated: bool             # True if the emulated 6WB firmware understands it
 
     def text(self, handle, value, limit=TEXT_LIMIT):
+        """The TextArea_SetText call that puts value into the text item handle, in this display's encoding."""
         # Decimal point, never comma: the 6WB distance font has no comma and the 6WA blanks the whole text.
-        value = str(value).replace(",", ".")[:limit]
-        return hudterm.TEXTAREA_SET_TEXT, struct.pack(">H", handle) + self.encode(value)
+        # Control characters are left out.
+        value = "".join(c for c in str(value).replace(",", ".") if c >= " " and c != "\x7f" and c != "\ufffd")
+        return hudterm.TEXTAREA_SET_TEXT, struct.pack(">H", handle) + self.encode(value, limit)
 
     def visibility(self, handle, on):
         return hudterm.SET_VISIBILITY, struct.pack(">HB", handle, 1 if on else 0)

@@ -10,13 +10,14 @@ a synthetic stream; what was seen on a real car is in "Status" below.
 
 Українською: [README.uk.md](README.uk.md).
 
-## Status (2026-12-20)
+## Status (2026-12-21)
 
 - Works on the car (2026-12-10, 0.5.2, 6WA cluster with HUD): CarPlay route hints on the cluster and the HUD.
 - Known on the car (0.6.0): no hints after a cold start until CarPlay reconnected, no track name on a 6WB cluster.
   Changes for both are in later versions, not yet rechecked on the car.
 - Not yet on the car: 0.8.2, where the arrow no longer covers the tachometer bar on a 6WA; 0.8.4: gives way to the
-  BMW navigation by itself, skips the start-of-route marker after a reroute, the "Restart CarPlay" row.
+  BMW navigation by itself, skips the start-of-route marker after a reroute, the "Restart CarPlay" row; 0.8.5:
+  Cyrillic and other letters the 6WB lacks are spelled in Latin, street fallback, lanes kept until the turn.
 
 ## The iAP2 hook
 
@@ -89,7 +90,7 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
   it to the end once more under a file lock, so a packet appended meanwhile is not lost; on the head unit
   (`/dev/shmem` has no file locks) it never empties the file, the hook starts it over past 1 MB.
 - Lanes: LaneGuidanceInformation (0x5204) sets are kept by index and the row the phone shows now is on the
-  screen (`.` not good, `o` good, `*` preferred). With `lanes=on` it also goes to the 6WB lane cells (handles
+  screen; a row the phone hides again before the turn stays until the current maneuver changes (0.8.5) (`.` not good, `o` good, `*` preferred). With `lanes=on` it also goes to the 6WB lane cells (handles
   0x23/0x24) under the arrow, on the cluster and (target `both`/`hud`) on the HUD; off by default, because the
   cells' sizes come from another car's measurements, not from ours (0.5.0):
   - filled arrows only, since the 6WB draws no outlines: lanes to take white, the others grey (at night the
@@ -121,7 +122,11 @@ Start the updated app once before replacing the plugin folder again.
 
 With `street=on`, the 6WB cluster and HUD show the street after the maneuver above the distance (handle 0x1A,
 checked on the 6WB firmware in the emulator, not yet in a car). The default is `street=off`. The 6WA's street field
-is unknown, so the 6WA gets none.
+is unknown, so the 6WA gets none. When the phone names no road for the maneuver, its description is shown, then
+the current road (0.8.5). The 6WB's text font is ISO-8859-15: letters it lacks are spelled in Latin, never as `?`
+(0.8.5): Ukrainian Cyrillic by the 2010 transliteration (`вул. Шевченка` -> `vul. Shevchenka`, `Київ` -> `Kyiv`;
+Russian letters the same way), Latin Extended-A without its marks (`Łódź` -> `Lódz`), typographic quotes and dashes
+as ASCII; anything else (emoji, other scripts) is left out. Twin of `latin_text()` in `sdk/nbte/nav.py`.
 
 `/var/opt/playnav/playnav.conf` (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),

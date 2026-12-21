@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.5",
+  "sha256": "c335aa2bc29290d9d6faade2d6188e3f58f7c81d57bc6b462336c77a688d6497",
+  "bytes": 246859,
+  "files": 10,
+  "released": "2026-12-21",
+  "notes": [
+    "6WB spells Cyrillic and other letters in Latin instead of '?', street name fallback, lane row kept until the turn"
+  ],
+  "requires": [],
+  "commit": "51aa09398fd81a4546aa974bae191918747b9db8"
+}

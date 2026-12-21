@@ -45,6 +45,7 @@ struct pn_maneuver {
     int has_type, type;
     int has_angle, exit_angle;     /* degrees clockwise from straight ahead */
     char road[PN_TEXT_BYTES];      /* road after the maneuver */
+    char description[PN_TEXT_BYTES];   /* the phone's sentence for it ("Turn right onto ..."), "" not sent */
     char between[PN_DISTANCE_BYTES];   /* distance from the maneuver before it: the phone's text, "" not sent */
     int between_unit;              /* its unit as DISTANCE_TO_MANEUVER_UNIT, -1 not sent */
     char params[PN_PARAMS_BYTES];  /* its last ManeuverUpdate: "id=hex" for numbers, "id:Nb" for longer (texts) */
@@ -98,6 +99,7 @@ struct pn_session {
     unsigned next;                 /* its index */
     int unit;                      /* -1 unknown */
     char distance[PN_DISTANCE_BYTES];
+    char current_road[PN_TEXT_BYTES];  /* the road the car is on, "" not sent */
     struct pn_maneuver maneuvers[PN_MANEUVERS];
     int next_slot;
     int route_seen;                /* a route guidance update came in this session */
@@ -106,6 +108,9 @@ struct pn_session {
     unsigned lane_index;           /* the lane set the phone shows now */
     struct pn_lane_set lane_sets[PN_LANE_SETS];
     int next_lane_set;
+    int has_held;                  /* the last lane row shown, kept until the maneuver it belongs to is passed */
+    unsigned held_for;             /* that maneuver's index (have_list) */
+    struct pn_lane_set held;
     char source_name[PN_TEXT_BYTES];   /* the app that guides, e.g. "Waze"; "" not sent */
     int source_guides;             /* -1 not sent, 0 the app sends no maneuvers (Waze on iOS), 1 it does */
     unsigned long syncs;           /* link resynchronisations: each one starts a new session */
@@ -137,7 +142,8 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint);
  * nothing (no route guidance at all). PN_WHY_HINT when pn_hint has a hint and the route is not finished. */
 int pn_why(const struct pn_session *session);
 
-/* 1 and the lane row the phone shows now (a copy of its set), or 0: none, hidden, or not known yet. */
+/* 1 and the lane row for the maneuver ahead (a copy of its set), or 0: none or not known yet. A row the phone hides
+ * again before the turn stays until the current maneuver changes. */
 int pn_lanes(const struct pn_session *session, struct pn_lane_set *lanes);
 
 /* 1 and the track to show now, or 0: nothing plays or the title is not known. Never guessed. */

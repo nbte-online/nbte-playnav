@@ -72,7 +72,7 @@ static unsigned long next_character(const unsigned char **text)
     return c;
 }
 
-/* ISO-8859-15 byte of a character, or '?' */
+/* ISO-8859-15 byte of a character, 0 when it has none */
 static unsigned char latin9(unsigned long c)
 {
     static const unsigned short swapped[8][2] = { {0xA4, 0x20AC}, {0xA6, 0x160}, {0xA8, 0x161}, {0xB4, 0x17D},
@@ -82,35 +82,114 @@ static unsigned char latin9(unsigned long c)
         if (c == swapped[i][1])
             return (unsigned char)swapped[i][0];
         if (c == swapped[i][0])
-            return '?';
+            return 0;
     }
-    return c < 0x100 ? (unsigned char)c : '?';
+    return c < 0x100 ? (unsigned char)c : 0;
+}
+
+/* Cyrillic U+0410..U+044F as Latin, Ukrainian national transliteration (2010); upper case is the first letter
+ * capitalised. The letters with a word-start form (Є Ї Й Ю Я) are in cyrillic_start. */
+static const char *const g_cyrillic[32] = {
+    "a", "b", "v", "h", "d", "e", "zh", "z", "y", "i", "k", "l", "m", "n", "o", "p",
+    "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "iu", "ia" };
+
+static const char *cyrillic(unsigned long c, int word_start, int *upper)
+{
+    *upper = (c >= 0x400 && c < 0x430) || c == 0x490;
+    if (c >= 0x410 && c < 0x450) {
+        unsigned k = (unsigned)(c - 0x410) % 32;
+        if (word_start && k == 9) return "y";       /* Й */
+        if (word_start && k == 30) return "yu";
+        if (word_start && k == 31) return "ya";
+        return g_cyrillic[k];
+    }
+    switch (c) {
+    case 0x404: case 0x454: return word_start ? "ye" : "ie";
+    case 0x406: case 0x456: return "i";
+    case 0x407: case 0x457: return word_start ? "yi" : "i";
+    case 0x401: case 0x451: return word_start ? "yo" : "io";
+    case 0x490: case 0x491: return "g";
+    }
+    return 0;
+}
+
+/* Latin Extended-A U+0100..U+017F without its marks */
+static const char g_latin_a[] =
+    "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUu"
+    "UuWwYyYZzZzZzs";
+
+/* ISO-8859-15 bytes of one character into out (up to 4), their count: the letter itself where Latin-9 has it, else
+ * the letter without its marks, Cyrillic transliterated, typographic quotes and dashes as ASCII; nothing for the
+ * rest (the Ukrainian apostrophe U+02BC among them), so a street the 6WB cannot spell loses letters, never turns
+ * into "????". Twin of latin_text() in sdk/nbte/nav.py. */
+static int latin_text(unsigned long c, int word_start, unsigned char *out)
+{
+    const char *spelled;
+    int upper, n = 0;
+    unsigned char b = latin9(c);
+    if (c >= 0x20 && c != 0x7F && (c < 0x80 || c >= 0xA0) && b) {
+        out[0] = b;
+        return 1;
+    }
+    if (c >= 0x100 && c < 0x180) {
+        out[0] = (unsigned char)g_latin_a[c - 0x100];
+        return 1;
+    }
+    if (c == 0x2018 || c == 0x2019) {
+        out[0] = '\'';
+        return 1;
+    }
+    if (c == 0x201C || c == 0x201D || c == 0x201E) {
+        out[0] = '"';
+        return 1;
+    }
+    if (c == 0x2010 || c == 0x2011 || c == 0x2012 || c == 0x2013 || c == 0x2014 || c == 0x2212) {
+        out[0] = '-';
+        return 1;
+    }
+    spelled = cyrillic(c, word_start, &upper);
+    for (; spelled && *spelled; spelled++, n++)
+        out[n] = (unsigned char)(n == 0 && upper ? *spelled - 'a' + 'A' : *spelled);
+    return n;
+}
+
+static int is_letter(unsigned long c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0;
 }
 
 /* Decimal point, never comma: the 6WB distance font has no comma and the 6WA blanks the whole text. The phone's
- * UTF-8 goes out as ISO-8859-15 (6WB, '?' where it has no letter) or UTF-16BE (6WA), at most `limit` characters;
- * control characters become '?'. */
+ * UTF-8 goes out as ISO-8859-15 (6WB, see latin_text) or UTF-16BE (6WA), at most `limit` characters; control
+ * characters are left out. */
 static void add_text(struct builder *b, unsigned handle, const char *value, int limit)
 {
     unsigned char data[3 + 4 * TEXT_LIMIT + 2], *at = data;
     const unsigned char *in = (const unsigned char *)value;
-    int i;
+    unsigned long before = ' ';
+    int i = 0;
     put16(&at, handle);
     *at++ = b->profile->utf16 ? 0 : 1;
-    for (i = 0; *in && i < limit; i++) {
+    while (*in && i < limit) {
         unsigned long c = next_character(&in);
         if (c == ',')
             c = '.';
-        else if (c < 0x20 || c == 0x7F)
-            c = '?';
+        if (c < 0x20 || c == 0x7F || c == 0xFFFD)
+            continue;
         if (!b->profile->utf16) {
-            *at++ = latin9(c);
+            unsigned char spelled[4];
+            int n = latin_text(c, !is_letter(before) && before != '\'' && before != 0x2019 && before != 0x2BC,
+                               spelled), k;
+            for (k = 0; k < n && i < limit; k++, i++)
+                *at++ = spelled[k];
         } else if (c >= 0x10000) {
             put16(&at, (unsigned)(0xD800 + ((c - 0x10000) >> 10)));
             put16(&at, (unsigned)(0xDC00 + ((c - 0x10000) & 0x3FF)));
+            i++;
         } else {
             put16(&at, (unsigned)c);
+            i++;
         }
+        before = c;
     }
     *at++ = 0;
     if (b->profile->utf16)
