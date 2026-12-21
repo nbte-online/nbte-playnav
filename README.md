@@ -4,15 +4,20 @@
 ![The sample arrow on the head-up display](hud-frame.png)
 ![Position on the HUD](position.png)
 
-Status: **in development. Not verified on a car.** The whole chain is written (0.5.0): the hook in the iAP2
-process, parsing, the hints on the cluster and the HUD with the displays found by themselves, priority over the
-tachometer. The hook is checked by host tests (the test plays the driver and the phone) and loads on the emulated
-head unit; the rest is checked in the emulator on a synthetic stream. It has not met a real `mm-ipod` or a real
-iPhone yet.
+The whole chain: the hook in the iAP2 process, parsing, the hints on the cluster and the HUD with the displays found
+by themselves, priority over the tachometer. Host tests play the driver and the phone; the emulator runs the rest on
+a synthetic stream; what was seen on a real car is in "Status" below.
 
 Українською: [README.uk.md](README.uk.md).
 
-## The iAP2 hook (T12.4): written, not verified on a car
+## Status (2026-12-20)
+
+- Works on the car (2026-12-10, 0.5.2, 6WA cluster with HUD): CarPlay route hints on the cluster and the HUD.
+- Known on the car (0.6.0): no hints after a cold start until CarPlay reconnected, no track name on a 6WB cluster.
+  Changes for both are in later versions, not yet rechecked on the car.
+- Not yet on the car: 0.8.2, where the arrow no longer covers the tachometer bar on a 6WA.
+
+## The iAP2 hook
 
 The stock head unit does not ask the iPhone for route data, so the phone does not send it. `libpnhook.so`
 (`src/pn_hook.c`) is loaded into the head unit's iAP2 process (`mm-ipod`) with `LD_PRELOAD`, stands in front of
@@ -39,7 +44,7 @@ a wrapper script next to it (`LD_PRELOAD` + run the copy) and sets a path manage
 restart of the head unit. It applies from `mm-ipod`'s next start (the next CarPlay connection). If CarPlay does
 not start with the hook, `playnav-qnx hook-off` or a restart of the head unit brings the stock state back.
 
-What is **not verified** and may fail on a car: whether the copy runs from `/dev/shmem` (for that case the wrapper
+What may still differ on another car or firmware: whether the copy runs from `/dev/shmem` (for that case the wrapper
 takes the binary from `/fs/sda0`), whether the driver writes its first packet with one `write()` (the hook
 recognises the transport by the first two bytes), whether the 0xAE01 substitute suits this version of `mm-ipod`.
 
@@ -48,7 +53,7 @@ project `st1ng/nbtevo-carplay-advanced` (PolyForm Noncommercial). The code of `p
 copied from that project; if PlayNav is ever distributed commercially, have a lawyer check this.
 
 The installer shows PlayNav with the status "in development" and **does not offer to install it** (`nbtapp.ini`
-`development=yes`) until the hook is verified on a car.
+`development=yes`).
 
 The iAP2 message numbers are also taken from third-party descriptions and are not verified against a recording of
 a real session (T12.1). Details and sources — `docs/carplay-nav.md`.
@@ -103,9 +108,13 @@ PlayNav stores the Hints and Media list choices in `/var/opt/playnav/off` and `/
 reboots and plugin updates. On startup, PlayNav copies an existing plugin configuration if the saved file is missing.
 Start the updated app once before replacing the plugin folder again.
 
+With `street=on`, the 6WB cluster and HUD show the street after the maneuver above the distance (handle 0x1A,
+checked on the 6WB firmware in the emulator, not yet in a car). The default is `street=off`. The 6WA's street field
+is unknown, so the 6WA gets none.
+
 `/var/opt/playnav/playnav.conf` (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),
-`grace_s=8`, `wait_s=3`, `lanes=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
+`grace_s=8`, `wait_s=3`, `lanes=off|on`, `street=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
 `/proc/<pid>/exefile`), `media=on|off` (initial choice until changed on screen, default off), `hook=auto|off` (the
 iAP2 hook;
 auto = follows the Hints switch, the default; `on` is read as auto), `sink=FILE` (tests: append the hudsend arguments to a
@@ -159,6 +168,10 @@ then `pictures`.
 This is not the CarPlay map itself (T55): that needs the phone's video surface placed in the tile, see
 `docs/roadmap.md` T55.
 
+From 0.8.3 the same hint ("150 m  Main St", in UTF-8) is also the live line of PlayNav's row on App Installer's Home
+(`pn_tile_info`, SDK `nbte_tileinfo.h`: `/dev/shmem/nbte/tile/PlayNav`, gone a minute after the last hint and when
+the daemon stops).
+
 ## Maneuvers without an arrow are recorded for the admin (0.8.0)
 
 When CarPlay sends a maneuver we have no arrow for (an off ramp, a ferry, an arrival side...), the cluster shows
@@ -187,8 +200,7 @@ The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk
 
 ## Open questions
 
-- The hook for the iAP2 stream on the head unit (T12.4): written, not verified on a car (see above). The first
-  run: `hook-on` by hand, then read `/dev/shmem/playnav/hook.log`.
+- The first run of the hook on a new car: `hook-on` by hand, then read `/dev/shmem/playnav/hook.log`.
 - When the stock BMW navigation is guiding, it must win: PlayNav obeys the `yield` file, but nothing creates it on a
   car yet. Known signs of the stock navigation (a distance-bar value ending in 00, `c07 00 26 00 17 02` to the HUD,
   a burst of another client's picture calls) were seen from inside the HMI process; whether a separate DSI client
@@ -217,3 +229,7 @@ It mounts and writes nothing: listing commands plus copies of the iAP2 process b
 `work/car/carplay-*/` (the report is `report.txt`). From this one can see which process talks to the phone, where
 it is started from, and whether a wrapper can be placed in front of it without writing to flash (a path-manager
 link in RAM, gone after a reboot).
+
+## Contact
+
+Questions, ideas, bug reports: info@nbte.online. Install the apps on your car: [nbte.online](https://nbte.online).

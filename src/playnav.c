@@ -28,6 +28,7 @@
  *                                         not described yet (its ManeuverUpdate comes after the RouteGuidanceUpdate)
  *   lanes=off | on                        the lane row in the 6WB lane cells of the cluster and the HUD; default
  *                                         off: the cells' sizes are measurements from another car, not ours
+ *   street=off | on                       street after the maneuver on the 6WB cluster and HUD, default off
  *   session_process=mm-ipod               the iAP2 process: when it was running and is gone, the CarPlay session
  *                                         ended and the hint goes at once; empty = do not watch (default on QNX
  *                                         mm-ipod, on the host empty)
@@ -48,6 +49,7 @@
  *   sink=FILE                             tests: append the hudsend arguments to FILE instead of running hudsend
  *                                         (media list lines start with "-H ca@102"); target=auto still asks
  *                                         <dir>/hudsend (a fake one) for the displays, without one it means both
+ *   hudtach=DIR                           tests: the HUD tachometer's state folder (default /dev/shmem/hudtach)
  * State dir (default /dev/shmem/playnav, RAM): playnav.pid, stream, screen.txt, tile.txt, playnav.log, unknown-N.txt
  * (record=, frames in base64 PPM), hook.log
  * (written by the hook inside mm-ipod), hook/ (wrapper and copy), and the switches:
@@ -76,6 +78,7 @@
  * with the hook, "playnav-qnx hook-off" or a restart of the head unit brings the stock state back.
  */
 #include "pn_nav.h"
+#include "nbte_tileinfo.h"     /* the live line of the tile on App Installer's Home */
 #ifndef QNX_TARGET
 #include <errno.h>              /* stream_lock: host builds have file locks */
 #include <sys/wait.h>           /* run_hudsend_out: fork/waitpid */
@@ -83,7 +86,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.2"
+#define PN_VERSION "0.8.3"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
@@ -108,6 +111,7 @@ static long g_detect_again_s = 30;   /* detect_s= */
 static long g_detect_at;             /* auto: when to look for the displays (again); -1 not planned */
 static char g_displays[16] = "searching";   /* auto: what the screen shows in place of the target */
 static char g_sink[200];
+static char g_hudtach[160] = "/dev/shmem/hudtach";   /* the tachometer's state folder: hudtach.pid, yielded */
 static int g_waze = 1;               /* waze=on: read the CarPlay picture while the phone sends no maneuvers; off;
                                       * always: read it whatever the phone says */
 static char g_waze_frame[200];       /* waze_frame=PATH: read this PPM instead of the screen (tests, emulator) */
@@ -279,7 +283,7 @@ static void restore_switch(const char *name, int initial)
 
 static void load_config(void)
 {
-    char path[260], text[1024], probe[1][PN_ARG_BYTES];
+    char path[260], text[1024];
     char *line = text;
     config_path(path, sizeof path);
     if (read_small(path, text, sizeof text) < 0)
@@ -309,6 +313,8 @@ static void load_config(void)
                 g_wait_s = strtol(value, 0, 10);
             else if (!strcmp(key, "lanes"))
                 g_lanes = !strcmp(value, "on");
+            else if (!strcmp(key, "street"))
+                pn_street = !strcmp(value, "on");
             else if (!strcmp(key, "session_process") && strlen(value) < sizeof g_session_process)
                 snprintf(g_session_process, sizeof g_session_process, "%s", value);
             else if (!strcmp(key, "detect_s"))
@@ -323,6 +329,8 @@ static void load_config(void)
                 snprintf(g_layout_path, sizeof g_layout_path, "%s", value);
             else if (!strcmp(key, "sink"))
                 snprintf(g_sink, sizeof g_sink, "%s", value);
+            else if (!strcmp(key, "hudtach") && strlen(value) < sizeof g_hudtach)
+                snprintf(g_hudtach, sizeof g_hudtach, "%s", value);
             else if (!strcmp(key, "waze"))
                 g_waze = !strcmp(value, "off") ? 0 : !strcmp(value, "always") ? 2 : 1;
             else if (!strcmp(key, "waze_frame") && strlen(value) < sizeof g_waze_frame)
@@ -338,7 +346,7 @@ static void load_config(void)
         }
         line = next;
     }
-    if (!g_auto && pn_hide_args(g_target, probe) < 0 && strcmp(g_target, "both")) {
+    if (!g_auto && pn_target_street(g_target) < 0) {
         log_line("unknown target %s, using auto", g_target);
         g_auto = 1;
     }
@@ -572,13 +580,13 @@ static void detect_displays(void)
 /* At start: the displays found last time, else look now. */
 static void start_displays(void)
 {
-    char path[200], text[16], probe_args[1][PN_ARG_BYTES];
+    char path[200], text[16];
     if (!g_auto)
         return;
     path_in_state(path, sizeof path, "displays");
     if (read_small(path, text, sizeof text) > 0) {
         trim(text);
-        if (pn_hide_args(text, probe_args) > 0) {
+        if (pn_target_street(text) >= 0) {
             use_displays(text);
             g_detect_at = -1;
             log_line("displays from the last run: %s", text);
@@ -636,7 +644,8 @@ static int same_picture(const struct pn_hint *a, const struct pn_hint *b)
 
 static int same_hint(const struct pn_hint *a, const struct pn_hint *b)
 {
-    return same_picture(a, b) && !strcmp(a->distance, b->distance) && !strcmp(a->unit, b->unit);
+    return same_picture(a, b) && !strcmp(a->distance, b->distance) && !strcmp(a->unit, b->unit) &&
+           (!pn_street || pn_target_street(g_target) <= 0 || !strcmp(a->road, b->road));
 }
 
 /* Brings the displays to the wanted hint (0 = none); a failed send is tried again after RETRY_S. */
@@ -646,7 +655,6 @@ static int same_hint(const struct pn_hint *a, const struct pn_hint *b)
  * answers with its state file "yielded" (the rows it kept) once its last frame has reached the HUD; we wait for that
  * (2 s at most) instead of a fixed pause. The 6WA (one picture for
  * arrow and bar) gets "full"; the 6WB cluster alone leaves the tachometer alone. */
-#define HUDTACH_DIR "/dev/shmem/hudtach"
 static void hud_claim(int on)
 {
     char path[200], text[16];
@@ -668,10 +676,12 @@ static void hud_claim(int on)
         close(fd);
     }
     pn_hud_top = 0;
-    if (access(HUDTACH_DIR "/hudtach.pid", 0) != 0)
+    snprintf(path, sizeof path, "%s/hudtach.pid", g_hudtach);
+    if (access(path, 0) != 0)
         return;
+    snprintf(path, sizeof path, "%s/yielded", g_hudtach);
     for (i = 0; i < 20; i++) {
-        if (read_small(HUDTACH_DIR "/yielded", text, sizeof text) > 0) {
+        if (read_small(path, text, sizeof text) > 0) {
             pn_hud_top = share ? (int)strtol(text, 0, 10) : 0;
             if (pn_hud_top < 0 || pn_hud_top > 40)
                 pn_hud_top = 0;
@@ -978,6 +988,24 @@ static void write_tile(const struct pn_hint *hint)
     write_whole(path, text);
 }
 
+/* Home's line (nbte_tileinfo.h): the hint while there is one, written again before it expires; gone without one */
+static void write_tile_info(const struct pn_hint *hint)
+{
+    static char last[NBTE_TILE_INFO_TEXT];
+    static long written;
+    char text[NBTE_TILE_INFO_TEXT];
+    long now = (long)time(0);
+    pn_tile_info(hint, text, sizeof text);
+    if (!strcmp(text, last) && (!text[0] || now - written < 20))
+        return;
+    snprintf(last, sizeof last, "%s", text);
+    written = now;
+    if (text[0])
+        nbte_tile_info_write("PlayNav", text, 60);
+    else
+        nbte_tile_info_clear("PlayNav");
+}
+
 static void write_screen(const struct pn_hint *hint, const struct pn_track *track, int enabled, int media,
                          const struct pn_lane_set *lanes, const char *note)
 {
@@ -1003,6 +1031,7 @@ static void write_screen(const struct pn_hint *hint, const struct pn_track *trac
     view.hook = hook_is_on();
     view.reconnect = g_hook_waiting;
     write_tile(hint);
+    write_tile_info(hint);
     pn_screen(&view, text, sizeof text);
     if (!strcmp(text, g_last_screen))
         return;
@@ -1585,6 +1614,7 @@ static int cmd_serve(void)
     show_lanes(0);
     show(0);
     show_track(0);
+    nbte_tile_info_clear("PlayNav");
     log_line("stopped");
     return 0;
 }

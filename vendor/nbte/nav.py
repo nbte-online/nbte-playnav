@@ -100,6 +100,7 @@ class Profile:
     instance: int
     area: int                  # whole nav area (SetVisibility)
     distance: int              # distance text
+    street: int                # street text, 0 where the field is not known (6WA)
     unit: int                  # unit text
     plane: int                 # picture we draw into and show
     twin: int                  # double-buffer partner, kept hidden
@@ -115,7 +116,13 @@ class Profile:
     def visibility(self, handle, on):
         return hudterm.SET_VISIBILITY, struct.pack(">HB", handle, 1 if on else 0)
 
-    def show_sequence(self, arrow, distance, unit):
+    def street_sequence(self, street):
+        """Show the street, clear it for an empty string or leave it untouched for None."""
+        if not self.street or street is None:
+            return []
+        return [self.text(self.street, street), self.visibility(self.street, bool(street))]
+
+    def show_sequence(self, arrow, distance, unit, street=None):
         """The messages that draw the arrow into the hidden plane, swap planes and show distance and unit."""
         points = self.transform(ARROWS[arrow])
         polygon = struct.pack(">HHBB", self.plane, 0, FILLED, len(points)) + b"".join(
@@ -129,18 +136,18 @@ class Profile:
                 self.visibility(self.distance, True), self.visibility(self.unit, True),
                 self.text(self.distance, distance),
                 self.text(self.unit, unit, 8),
-                self.visibility(self.area, True)]
+                self.visibility(self.area, True)] + self.street_sequence(street)
 
-    def hide_sequence(self):
-        return [self.visibility(self.area, False)]
+    def hide_sequence(self, street=False):
+        return [self.visibility(self.area, False)] + self.street_sequence("" if street else None)
 
 
 PROFILES = {
-    "6wb": Profile("6wb", hudterm.CLUSTER, area=0x17, distance=0x1B, unit=0x1C, plane=0x20, twin=0x1F,
+    "6wb": Profile("6wb", hudterm.CLUSTER, area=0x17, distance=0x1B, unit=0x1C, street=0x1A, plane=0x20, twin=0x1F,
                    encode=_latin9, transform=lambda points: list(points), emulated=True),
-    "6wb-hud": Profile("6wb-hud", hudterm.HEAD_UP_DISPLAY, area=0x17, distance=0x1B, unit=0x1C, plane=0x20,
-                       twin=0x1F, encode=_latin9, transform=_scale(0.45, dx=10), emulated=True),
-    "6wa": Profile("6wa", hudterm.CLUSTER, area=1, distance=3, unit=4, plane=5, twin=6,
+    "6wb-hud": Profile("6wb-hud", hudterm.HEAD_UP_DISPLAY, area=0x17, distance=0x1B, unit=0x1C, street=0x1A,
+                       plane=0x20, twin=0x1F, encode=_latin9, transform=_scale(0.45, dx=10), emulated=True),
+    "6wa": Profile("6wa", hudterm.CLUSTER, area=1, distance=3, unit=4, street=0, plane=5, twin=6,
                    encode=_utf16, transform=_fit(24, -6, 116, 86), emulated=False),
 }
 
@@ -158,15 +165,16 @@ def profiles(target):
     return [PROFILES[name] for name in TARGETS[target]]
 
 
-def show_messages(arrow, distance, unit, target="both"):
+def show_messages(arrow, distance, unit, target="both", street=None):
     """[(instance, function, data)] for one hint on every display of the target."""
     if arrow not in ARROWS:
         raise ValueError(f"unknown arrow {arrow!r}, expected one of {', '.join(ARROWS)}")
-    return [(p.instance, fkt, data) for p in profiles(target) for fkt, data in p.show_sequence(arrow, distance, unit)]
+    return [(p.instance, fkt, data) for p in profiles(target)
+            for fkt, data in p.show_sequence(arrow, distance, unit, street)]
 
 
-def hide_messages(target="both"):
-    return [(p.instance, fkt, data) for p in profiles(target) for fkt, data in p.hide_sequence()]
+def hide_messages(target="both", street=False):
+    return [(p.instance, fkt, data) for p in profiles(target) for fkt, data in p.hide_sequence(street)]
 
 
 def c_header():
@@ -184,13 +192,13 @@ def c_header():
              "struct pn_arrow { unsigned char count; short points[PN_ARROW_POINTS][2]; };",
              "struct pn_profile {", "    const char *name;",
              "    unsigned char instance, utf16;                 /* utf16: text encoding 00, else 01 (ISO-8859-15) */",
-             "    unsigned short area, distance, unit, plane, twin;",
+             "    unsigned short area, distance, unit, street, plane, twin;",
              "    struct pn_arrow arrows[PN_ARROW_COUNT];", "};", "",
              "static const struct pn_profile pn_profiles[PN_PROFILE_COUNT] = {"]
     for profile in PROFILES.values():
-        lines.append('    { "%s", %d, %d, 0x%X, 0x%X, 0x%X, 0x%X, 0x%X, {' % (
+        lines.append('    { "%s", %d, %d, 0x%X, 0x%X, 0x%X, 0x%X, 0x%X, 0x%X, {' % (
             profile.name, profile.instance, profile.encode is _utf16, profile.area, profile.distance, profile.unit,
-            profile.plane, profile.twin))
+            profile.street, profile.plane, profile.twin))
         for name in names:
             points = profile.transform(ARROWS[name])
             lines.append("        { %d, { %s } }," % (len(points), ", ".join("{%d, %d}" % point for point in points)))

@@ -18,11 +18,14 @@
 
 
 /* Fills out with the arguments; returns their count, or -1 for an unknown target.
- * text_only: just the distance and unit texts, for a hint whose arrow is on the display already. */
+ * text_only: update only the text fields, for a hint whose arrow is on the display already. */
 /* Rows at the top of the 6WB HUD picture kept by the HUD tachometer (its thin rpm strip in the twin picture) while
  * a hint shows: 0 = the whole picture is ours. With rows kept and our digits off, the arrow is drawn smaller and lower
  * in the plane, and the twin picture (the strip) is left alone. */
 extern int pn_hud_top;
+extern int pn_street;
+/* Street handle, 0 for no known field, -1 for an invalid target. */
+int pn_target_street(const char *name);
 int pn_show_args(const char *target, const struct pn_hint *hint, int text_only, char out[][PN_ARG_BYTES]);
 int pn_hide_args(const char *target, char out[][PN_ARG_BYTES]);
 
@@ -64,6 +67,10 @@ struct pn_view {
  * character it has no letter for becomes '?'), at most PN_TILE_ROOM characters, or "No route" without a hint. */
 #define PN_TILE_ROOM 20
 void pn_tile(const struct pn_hint *hint, char *out, size_t capacity);
+
+/* The live line of PlayNav's tile on App Installer's Home (nbte_tileinfo.h): "<distance> <unit>  <road>" in UTF-8,
+ * "" without a hint (the line is cleared then). */
+void pn_tile_info(const struct pn_hint *hint, char *out, size_t capacity);
 
 /* The seven lines the PlayNav screen shows, each at most 33 characters (the width of a screen row). */
 void pn_screen(const struct pn_view *view, char *out, size_t capacity);

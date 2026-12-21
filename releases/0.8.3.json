@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.3",
+  "sha256": "fe3d319633beb1adf57de3259bb69849ef4c0e35f0dec1bd299f48266a4a1adf",
+  "bytes": 239194,
+  "files": 10,
+  "released": "2026-12-21",
+  "notes": [
+    "Live hint line on App Installer's Home row; test switch for the tachometer's state folder"
+  ],
+  "requires": [],
+  "commit": "2015500c7f23aacd6e4f34e074b491d2584e8013"
+}

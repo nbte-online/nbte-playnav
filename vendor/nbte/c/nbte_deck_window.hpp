@@ -22,6 +22,10 @@
 //
 // The window opens on the list's first select or press, not on "shown": a parent screen's preview pane shows a
 // state while the cursor only passes its button. It closes when no state of it is shown for two polls.
+//
+// native = true (Deck's addapps_view=native): the lists hold the screen's real rows, filled by the plugin from the
+// daemon's model, and no renderer draws over them. Then there is no ring of blank rows and deckPress is not used: the
+// plugin sends "aa tap N" / "aa tapb K" for the row pressed. Open, Back, close and aa_nav work as above.
 #ifndef NBTE_DECK_WINDOW_HPP
 #define NBTE_DECK_WINDOW_HPP
 
@@ -34,7 +38,7 @@ const char* const kDeckStateDir = "/dev/shmem/nbtdeck";
 const unsigned kDeckLevels = 3, kDeckRingRows = 2000;
 
 struct DeckWindow {
-    const char* openCmd;                           // "aa open" or "aa open apps"
+    const char* openCmd;                           // "aa open", "aa open native" or "aa open apps"
     unsigned states[kDeckLevels];                  // hmiState per depth: the list, a card, a card over a card
     unsigned events[kDeckLevels];                  // focusEvent to each of them
     unsigned levels;                               // how many of them the XML has
@@ -42,6 +46,7 @@ struct DeckWindow {
     void (*onMain)(bmw::PluginApp* app);           // aa_nav "main"
     bool (*onOpenApp)(const char* app);            // aa_nav "open:APP"
     void (*log)(const char* line);                 // or 0
+    bool native;                                   // the plugin fills the lists itself (see above)
     // state
     bool open, shown[kDeckLevels], left[kDeckLevels];
     int row, count, gone, level;                  // level: the depth aa_nav named last
@@ -220,6 +225,7 @@ inline const char* hmiLanguage() {
     }
 }
 
+/* the HMI's language for the daemon's texts; the native lists get them as UTF-16 (nbte_deck_list.hpp), Cyrillic too */
 inline void deckWriteLanguage() {
     static const char* last;
     const char* code = hmiLanguage();
@@ -244,6 +250,11 @@ inline void deckSelect(DeckWindow& w, const bmw::Parcel& p) {
     if (!d || p.size() < 6) return;
     const unsigned n = p.size();
     const int row = (int)((unsigned)d[n - 4] << 24 | (unsigned)d[n - 3] << 16 | (unsigned)d[n - 2] << 8 | d[n - 1]);
+    if (w.native) {                                // no ring: the row is the plugin's to map
+        if (row >= 0) deckOpen(w);
+        w.row = row;
+        return;
+    }
     deckOpen(w, row);
     if (w.row >= 0 && row != w.row) { w.count += row - w.row; deckWriteRing(w); }
     w.row = row;
@@ -262,9 +273,11 @@ inline void deckShown(DeckWindow& w, bmw::PluginApp* app, unsigned k, bool on) {
     w.row = -1;                                    // the other list reports its own row next: a new base, no jump
     if (on) {
         deckEnsure();
-        if (!w.filled) deckFillRing(w, app);       // once: a refill takes seconds and the list drops notches meanwhile
-        w.filled = true;
-        if (!w.open) { w.count = 1000; deckWriteRing(w); }   // the base before "open": deck-qnx reads it as the start
+        if (!w.native && !w.filled) {                  // once: a refill takes seconds, the list drops notches
+            deckFillRing(w, app);
+            w.filled = true;                           // not in native mode: a later overlay opening needs the rows
+        }
+        if (!w.native && !w.open) { w.count = 1000; deckWriteRing(w); }   // the base deck-qnx reads as the start
         if (k + 1 < w.levels && w.left[k + 1] && w.open) deckSend(w, "aa back");
         if (k + 1 < w.levels) w.left[k + 1] = false;
         return;

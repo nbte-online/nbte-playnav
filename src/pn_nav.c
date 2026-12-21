@@ -473,6 +473,7 @@ static void add_camera(struct builder *b, int moved)
 }
 
 int pn_hud_top;
+int pn_street;
 
 /* The HUD tachometer keeps the top rows: only on the 6WB HUD picture, and only while the twin is not ours. */
 static int sharing(const struct pn_profile *p)
@@ -585,6 +586,29 @@ static const struct pn_target *find_target(const char *name)
     return 0;
 }
 
+int pn_target_street(const char *name)
+{
+    const struct pn_target *target = find_target(name);
+    int i;
+    if (!target)
+        return -1;
+    for (i = 0; target->profiles[i] >= 0; i++) {
+        unsigned handle = pn_profiles[target->profiles[i]].street;
+        if (handle)
+            return (int)handle;
+    }
+    return 0;
+}
+
+static void add_street(struct builder *b, const char *road)
+{
+    unsigned handle = b->profile->street;
+    if (pn_street && handle) {
+        add_text(b, handle, road, TEXT_LIMIT);
+        add_visibility(b, handle, road[0] != 0);
+    }
+}
+
 int pn_show_args(const char *target_name, const struct pn_hint *hint, int text_only, char out[][PN_ARG_BYTES])
 {
     const struct pn_target *target = find_target(target_name);
@@ -595,6 +619,7 @@ int pn_show_args(const char *target_name, const struct pn_hint *hint, int text_o
     for (i = 0; target->profiles[i] >= 0; i++) {
         b.profile = &pn_profiles[target->profiles[i]];
         add_show(&b, hint, text_only);
+        add_street(&b, hint->road);
     }
     return b.count;
 }
@@ -609,6 +634,7 @@ int pn_hide_args(const char *target_name, char out[][PN_ARG_BYTES])
     for (i = 0; target->profiles[i] >= 0; i++) {
         b.profile = &pn_profiles[target->profiles[i]];
         add_visibility(&b, b.profile->area, 0);
+        add_street(&b, "");
     }
     return b.count;
 }
@@ -767,6 +793,17 @@ void pn_tile(const struct pn_hint *hint, char *out, size_t capacity)
     }
     line[PN_TILE_ROOM] = 0;
     snprintf(out, capacity, "%s\n%s\n", picture, line);
+}
+
+void pn_tile_info(const struct pn_hint *hint, char *out, size_t capacity)
+{
+    int n;
+    out[0] = 0;
+    if (!hint)
+        return;
+    n = snprintf(out, capacity, "%s%s%s", hint->distance, hint->unit ? " " : "", hint->unit ? hint->unit : "");
+    if (hint->road[0] && n >= 0 && (size_t)n < capacity)
+        snprintf(out + n, capacity - (size_t)n, "%s%s", n ? "  " : "", hint->road);
 }
 
 /* Copies at most `characters` UTF-8 characters, never half of one. */

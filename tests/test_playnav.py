@@ -96,10 +96,14 @@ class TileTest(unittest.TestCase):
         return subprocess.run([BIN["core"], "tile", *arguments], check=True, stdout=subprocess.PIPE).stdout
 
     def test_no_route(self):
-        self.assertEqual(self.tile(), b"none\nNo route\n")
+        self.assertEqual(self.tile(), b"none\nNo route\ninfo=\n")
 
     def test_arrow_distance_road(self):
-        self.assertEqual(self.tile("2", "150", "m", "Main St"), b"right\n150 m  Main St\n")
+        self.assertEqual(self.tile("2", "150", "m", "Main St"), b"right\n150 m  Main St\ninfo=150 m  Main St\n")
+
+    def test_home_line_keeps_utf8(self):
+        info = self.tile("4", "1.2", "km", "\u0412\u0443\u043b\u0438\u0446\u044f").decode().splitlines()[2]
+        self.assertEqual(info, "info=1.2 km  \u0412\u0443\u043b\u0438\u0446\u044f")
 
     def test_roundabout_and_camera(self):
         self.assertTrue(self.tile("0@2", "300", "m", "").startswith(b"roundabout\n300 m\n"))
@@ -171,9 +175,10 @@ def route_update(index=None, state=1, distance="300", unit=2, lane_index=None, l
     return iap2.control_message(iap2.ROUTE_GUIDANCE_UPDATE, parameters)
 
 
-def maneuver_update(index, type_):
+def maneuver_update(index, type_, road=None):
+    extra = [] if road is None else [(4, road.encode() + b"\0")]
     return iap2.control_message(iap2.MANEUVER_UPDATE, [(iap2.MANEUVER_INDEX, index.to_bytes(2, "big")),
-                                                       (iap2.MANEUVER_TYPE, bytes([type_]))])
+                                                       (iap2.MANEUVER_TYPE, bytes([type_]))] + extra)
 
 
 def s16(value):
@@ -740,7 +745,7 @@ class Daemon(unittest.TestCase):
         with gzip.open(os.path.join(APP, "tests", "waze", "l0_roundabout_exit2.ppm.gz"), "rb") as source, \
                 open(frame, "wb") as out:
             out.write(source.read())
-        self.start_in_plugins(True, target="cluster", waze_frame=frame)
+        self.start_in_plugins(True, target="cluster", waze_frame=frame, street="on")
         self.feed(packets(self.off_ramp(), route_update(3, 1, source=("Maps", 1))))
         record = os.path.join(self.dir, "record", "maneuvers.log")
         self.wait(lambda: os.path.exists(record), "no record of the off-ramp")
@@ -961,6 +966,28 @@ class Daemon(unittest.TestCase):
         self.assertEqual(self.sent()[1], arguments_of(nav.show_messages("left", "900", "m", "cluster")))
         time.sleep(3.2)
         self.assertEqual(len(self.sent()), 2, "hidden although the route came back")
+
+    def test_street_default_off(self):
+        self.start(target="both")
+        self.link(maneuver_update(1, 2, "Main"), route_update(1, distance="150"))
+        self.wait(lambda: self.sent() == [self.right_150("both")], "default calls changed")
+
+    def test_street_on_cluster_and_clear_without_arrow_change(self):
+        self.start(target="both", street="on")
+        road = "Café €" + "x" * 30
+        self.link(maneuver_update(1, 2, road), route_update(1, distance="150"))
+        expected = arguments_of(nav.show_messages("right", "150", "m", "both", street=road))
+        self.wait(lambda: self.sent() == [expected], "wrong street or HUD calls")
+        self.link(maneuver_update(2, 2), route_update(2, distance="150"))
+        self.wait(lambda: len(self.sent()) == 2, "old street still visible")
+        self.assertIn("0:210:001a0100 0:204:001a00", self.sent()[1])
+        self.link(route_update(2, state=2))
+        self.wait(lambda: self.sent()[2:] == [arguments_of(nav.hide_messages("both", street=True))], "no clear")
+
+    def test_street_ignored_on_6wa(self):
+        self.start(target="6wa", street="on")
+        self.link(maneuver_update(1, 2, "Main"), route_update(1, distance="150"))
+        self.wait(lambda: self.sent() == [self.right_150("6wa")], "unexpected 6WA street calls")
 
     def test_arrival_hides_at_once(self):
         self.start(target="cluster", grace_s=60)

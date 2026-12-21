@@ -164,6 +164,8 @@ int main(int argc, char **argv)
         }
         pn_tile(argc == 6 ? &hint : 0, text, sizeof text);
         fputs(text, stdout);
+        pn_tile_info(argc == 6 ? &hint : 0, text, sizeof text);
+        printf("info=%s\n", text);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "hide"))

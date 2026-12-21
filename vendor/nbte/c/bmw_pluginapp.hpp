@@ -109,13 +109,24 @@ public:
     private:
         T m_value;
     };
-    enum { kTypeInt = 0x10, kTypeBool = 0x13, kTypeString = 0x22 };
+    enum { kTypeInt = 0x10, kTypeBool = 0x13, kTypeString = 0x22, kTypeWString = 0x25 };
     ~Variant();                                  // _ZN3bmw7VariantD1Ev
     IObjectContainer* m_obj;
 };
 template <> inline int Variant::ObjectContainer<int>::type() const { return kTypeInt; }
 template <> inline int Variant::ObjectContainer<bool>::type() const { return kTypeBool; }
 template <> inline int Variant::ObjectContainer< BasicString<char> >::type() const { return kTypeString; }
+// UTF-16 string (type 0x25, HmiMain3D vtable 0x382bd20). libCoreFramework exports BasicString<unsigned short>'s
+// constructor from a pointer and its destructor, not its copy constructor: this container is built from the
+// characters and clones through them.
+template <> class Variant::ObjectContainer< BasicString<unsigned short> > : public Variant::IObjectContainer {
+public:
+    explicit ObjectContainer(const unsigned short* s) : m_value(s) {}
+    virtual int type() const { return kTypeWString; }
+    virtual IObjectContainer* clone() const { return new ObjectContainer(m_value.raw()); }
+private:
+    BasicString<unsigned short> m_value;
+};
 
 template <typename K, typename V> class Map {
 public:
@@ -130,6 +141,12 @@ public:
             for (const Assoc* a = static_cast<Assoc**>(m_table)[b]; a; a = a->next)
                 if (a->key == key) return &a->value;
         return 0;
+    }
+    // Visits every (key, value) pair, bucket order (for logging unknown argument maps).
+    template <typename F> void each(F f) const {
+        if (!m_table) return;
+        for (unsigned b = 0; b < m_hashSize; ++b)
+            for (const Assoc* a = static_cast<Assoc**>(m_table)[b]; a; a = a->next) f(a->key, a->value);
     }
 private:
     void* m_table;
@@ -217,6 +234,7 @@ public:
     void triggerEventWithMap(unsigned eventId, const Map<unsigned, Variant>& params);  // libAppFramework 0x54c8
     void updateModel(unsigned modelId, const char* text);                           // raDataModel
     void updateModel(unsigned modelId, const BasicString<char>& text);              // raDataModel
+    void updateModel(unsigned modelId, const BasicString<unsigned short>& text);    // raDataModel, UTF-16: shown whole
     void updateModel(unsigned modelId, const DataTableBase& table);                 // raListModel
     void updateModel(unsigned modelId, const Image& image);                         // raImageModel
     void updateModel(unsigned modelId, const TextID& text);                         // textIdModel

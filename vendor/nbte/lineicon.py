@@ -93,7 +93,18 @@ def apps(x, y):
     return max(outline(rounded_square(x, y, cx, cy, 7.5, 2.5)) for cx in (15.0, 33.0) for cy in (15.0, 33.0))
 
 
-NAMES = {"apps": apps, "globe": globe, "weather": weather}
+def installer(x, y):
+    """An arrow down into an open tray: the usual sign for getting and installing something."""
+    arrow = min(segment(x, y, 24.0, 7.0, 24.0, 29.0),          # shaft
+                segment(x, y, 15.0, 20.5, 24.0, 29.5),         # head, left
+                segment(x, y, 33.0, 20.5, 24.0, 29.5))         # head, right
+    tray = min(segment(x, y, 8.0, 27.0, 8.0, 39.0),            # tray: two sides and the floor
+               segment(x, y, 40.0, 27.0, 40.0, 39.0),
+               segment(x, y, 8.0, 39.0, 40.0, 39.0))
+    return max(outline(arrow), outline(tray))
+
+
+NAMES = {"apps": apps, "globe": globe, "installer": installer, "weather": weather}
 
 
 def render(name, size=SIZE):
