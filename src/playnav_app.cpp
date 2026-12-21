@@ -29,7 +29,7 @@
 #include "nbte_pad.hpp"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.8.5"
+#define PN_APP_VERSION "0.8.6"
 
 namespace {
 
@@ -61,7 +61,7 @@ char g_dir[200];                                // the plugin folder: daemon and
 bool g_polling;
 unsigned g_polls = kMaxPolls;                    // idle until the screen is focused
 char g_shown[1024];
-char g_tileShown[96];                            // the tile.txt last put on the pad
+char g_tileShown[128];                            // the tile.txt last put on the pad
 
 void alog(const char* fmt, ...) {
     char line[400];
@@ -242,15 +242,15 @@ void showTile(bmw::PluginApp* app, const char* tile) {
         nbte::PadRow().image(0).text(" ").flag(false).text(" ").show(app, kPadModel);
         return;
     }
-    char line[64];
+    char line[128];
     snprintf(line, sizeof line, "%s", newline ? newline + 1 : " ");
     char* end = strchr(line, '\n');
     if (end) *end = 0;
-    nbte::PadRow().image(kTileImage0 + picture).text(" ").flag(true).text(line).show(app, kPadModel);
+    nbte::PadRow().image(kTileImage0 + picture).text(" ").flag(true).wtext(line).show(app, kPadModel);
 }
 
 void pollTile(bmw::PluginApp* app) {
-    char path[128], tile[96];
+    char path[128], tile[128];
     statePath(path, sizeof path, "tile.txt");
     if (readText(path, tile, sizeof tile) > 0) showTile(app, tile);
 }

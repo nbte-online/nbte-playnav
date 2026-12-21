@@ -26,6 +26,7 @@ TOOLS = {
     "theme": ("nbte.theme", "HMI colour themes: list and patch the colour registry"),
     "guest": ("nbte.emu.guest", "emulator: run a command or copy a file in the guest"),
     "frames": ("nbte.emu.frames", "emulator: save the current frame of a display as PNG"),
+    "font6wb": ("nbte.emu.font6wb", "emulator: check the 6WB text font against nbte.nav (check, scan)"),
     "menu": ("nbte.emu.menu", "emulator: walk a menu path and save the screen it ends on"),
     "runs": ("nbte.emu.runs", "emulator: where the live run is"),
 }

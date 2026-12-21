@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.6",
+  "sha256": "a60c130dffca6101db996d898c49982c15176c52a8332aa430eaf24595eef0f9",
+  "bytes": 248087,
+  "files": 10,
+  "released": "2026-12-21",
+  "notes": [
+    "Cyrillic street, distance and unit on the 6WB cluster and HUD as they are, and on the main-menu tile"
+  ],
+  "requires": [],
+  "commit": "fcf5c7399932cc860cab8c27f043ae2e547f6b09"
+}

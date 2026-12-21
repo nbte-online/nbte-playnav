@@ -17,7 +17,8 @@ a synthetic stream; what was seen on a real car is in "Status" below.
   Changes for both are in later versions, not yet rechecked on the car.
 - Not yet on the car: 0.8.2, where the arrow no longer covers the tachometer bar on a 6WA; 0.8.4: gives way to the
   BMW navigation by itself, skips the start-of-route marker after a reroute, the "Restart CarPlay" row; 0.8.5:
-  Cyrillic and other letters the 6WB lacks are spelled in Latin, street fallback, lanes kept until the turn.
+  street fallback, lanes kept until the turn; 0.8.6: Cyrillic as it is on the 6WB cluster and HUD (no longer
+  spelled in Latin) and on the main-menu tile.
 
 ## The iAP2 hook
 
@@ -123,10 +124,14 @@ Start the updated app once before replacing the plugin folder again.
 With `street=on`, the 6WB cluster and HUD show the street after the maneuver above the distance (handle 0x1A,
 checked on the 6WB firmware in the emulator, not yet in a car). The default is `street=off`. The 6WA's street field
 is unknown, so the 6WA gets none. When the phone names no road for the maneuver, its description is shown, then
-the current road (0.8.5). The 6WB's text font is ISO-8859-15: letters it lacks are spelled in Latin, never as `?`
-(0.8.5): Ukrainian Cyrillic by the 2010 transliteration (`вул. Шевченка` -> `vul. Shevchenka`, `Київ` -> `Kyiv`;
-Russian letters the same way), Latin Extended-A without its marks (`Łódź` -> `Lódz`), typographic quotes and dashes
-as ASCII; anything else (emoji, other scripts) is left out. Twin of `latin_text()` in `sdk/nbte/nav.py`.
+the current road (0.8.5). Texts go to the 6WB as UTF-16 (0.8.6): street, distance and unit show Cyrillic as it is
+(`вул. Шевченка`, `км`), and so do Latin with marks, Greek and the other scripts the 6WB font draws. The Ukrainian
+apostrophe U+02BC becomes `’`; a character the font has no glyph for (emoji, arrows) is left out, never shown as
+`?`. The font's table is `WB_GLYPHS` in `sdk/nbte/nav.py`, read off the 6WB firmware in the emulator; `nbte font6wb
+check` checks it again there. The 6WA has always got UTF-16. The main-menu tile shows the street in Cyrillic too
+(0.8.6; before, it showed `?`).
+
+![Cyrillic street on the 6WB cluster, emulator](cyrillic-cluster.png)
 
 `/var/opt/playnav/playnav.conf` (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),
@@ -229,7 +234,6 @@ The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk
   names mm-ipod on the head unit: to check on a car. Then `lanes=on` can become the default.
 - `target=auto` on a car: whether a car without a HUD answers on instance 2, and whether the cluster refuses
   ImageGetSize before the BMW navigation has set up its handles (then it is asked again every `detect_s`).
-- The distance text goes in the display's encoding (ISO-8859-15 on the 6WB: characters it lacks become `?`).
 
 ## On a car: the first step (read only)
 

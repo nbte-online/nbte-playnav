@@ -1,8 +1,8 @@
 /* pn_nav.h - a nav hint as HUDTerminal messages for sdk/native/hudsend ("INST:FKT:HEX" arguments), and the screen text.
  *
  * The C twin of sdk/nbte/nav.py show_messages / hide_messages; the tables come from it (pn_arrows.h) and a
- * host test compares the arguments byte for byte. Distance and unit are the phone's UTF-8 in the display's
- * encoding (ISO-8859-15 on the 6WB, '?' where it has no letter; UTF-16BE on the 6WA), as nav.py sends them.
+ * host test compares the arguments byte for byte. Texts are the phone's UTF-8 as UTF-16BE (on the 6WB only what its
+ * font draws, Cyrillic included; see font_text in nav.py), as nav.py sends them.
  * Also the lane row (PlayNav 0.3, not in nav.py): small arrows in the 6WB lane cells of cluster and HUD. Pure: no I/O.
  */
 #ifndef PN_NAV_H
@@ -63,9 +63,10 @@ struct pn_view {
 };
 
 /* The main-menu tile (PlayNav 0.7): two lines, "<picture>\n<text>\n". picture: an arrow name of pn_arrows.h,
- * "roundabout", "camera" or "none" (no hint); text: "<distance> <unit> <road>" in Latin-1 for the HMI pad (a
- * character it has no letter for becomes '?'), at most PN_TILE_ROOM characters, or "No route" without a hint. */
+ * "roundabout", "camera" or "none" (no hint); text: "<distance> <unit>  <road>" in UTF-8 (the plugin shows it as a
+ * UTF-16 string, Cyrillic too), at most PN_TILE_ROOM characters, or "No route" without a hint. */
 #define PN_TILE_ROOM 20
+#define PN_TILE_BYTES 128              /* tile.txt: a picture name and 20 characters of UTF-8 */
 void pn_tile(const struct pn_hint *hint, char *out, size_t capacity);
 
 /* The live line of PlayNav's tile on App Installer's Home (nbte_tileinfo.h): "<distance> <unit>  <road>" in UTF-8,

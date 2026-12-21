@@ -72,128 +72,46 @@ static unsigned long next_character(const unsigned char **text)
     return c;
 }
 
-/* ISO-8859-15 byte of a character, 0 when it has none */
-static unsigned char latin9(unsigned long c)
+/* The character the 6WB shows for c: itself where its font draws it (pn_wb_glyphs: Cyrillic, Latin, Greek), the
+ * Ukrainian apostrophe U+02BC as U+2019, else 0: left out, never '?'. Twin of
+ * font_text() in sdk/nbte/nav.py. */
+static unsigned long font_char(unsigned long c)
 {
-    static const unsigned short swapped[8][2] = { {0xA4, 0x20AC}, {0xA6, 0x160}, {0xA8, 0x161}, {0xB4, 0x17D},
-                                                  {0xB8, 0x17E}, {0xBC, 0x152}, {0xBD, 0x153}, {0xBE, 0x178} };
     int i;
-    for (i = 0; i < 8; i++) {
-        if (c == swapped[i][1])
-            return (unsigned char)swapped[i][0];
-        if (c == swapped[i][0])
-            return 0;
-    }
-    return c < 0x100 ? (unsigned char)c : 0;
-}
-
-/* Cyrillic U+0410..U+044F as Latin, Ukrainian national transliteration (2010); upper case is the first letter
- * capitalised. The letters with a word-start form (Є Ї Й Ю Я) are in cyrillic_start. */
-static const char *const g_cyrillic[32] = {
-    "a", "b", "v", "h", "d", "e", "zh", "z", "y", "i", "k", "l", "m", "n", "o", "p",
-    "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "iu", "ia" };
-
-static const char *cyrillic(unsigned long c, int word_start, int *upper)
-{
-    *upper = (c >= 0x400 && c < 0x430) || c == 0x490;
-    if (c >= 0x410 && c < 0x450) {
-        unsigned k = (unsigned)(c - 0x410) % 32;
-        if (word_start && k == 9) return "y";       /* Й */
-        if (word_start && k == 30) return "yu";
-        if (word_start && k == 31) return "ya";
-        return g_cyrillic[k];
-    }
-    switch (c) {
-    case 0x404: case 0x454: return word_start ? "ye" : "ie";
-    case 0x406: case 0x456: return "i";
-    case 0x407: case 0x457: return word_start ? "yi" : "i";
-    case 0x401: case 0x451: return word_start ? "yo" : "io";
-    case 0x490: case 0x491: return "g";
-    }
-    return 0;
-}
-
-/* Latin Extended-A U+0100..U+017F without its marks */
-static const char g_latin_a[] =
-    "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUu"
-    "UuWwYyYZzZzZzs";
-
-/* ISO-8859-15 bytes of one character into out (up to 4), their count: the letter itself where Latin-9 has it, else
- * the letter without its marks, Cyrillic transliterated, typographic quotes and dashes as ASCII; nothing for the
- * rest (the Ukrainian apostrophe U+02BC among them), so a street the 6WB cannot spell loses letters, never turns
- * into "????". Twin of latin_text() in sdk/nbte/nav.py. */
-static int latin_text(unsigned long c, int word_start, unsigned char *out)
-{
-    const char *spelled;
-    int upper, n = 0;
-    unsigned char b = latin9(c);
-    if (c >= 0x20 && c != 0x7F && (c < 0x80 || c >= 0xA0) && b) {
-        out[0] = b;
-        return 1;
-    }
-    if (c >= 0x100 && c < 0x180) {
-        out[0] = (unsigned char)g_latin_a[c - 0x100];
-        return 1;
-    }
-    if (c == 0x2018 || c == 0x2019) {
-        out[0] = '\'';
-        return 1;
-    }
-    if (c == 0x201C || c == 0x201D || c == 0x201E) {
-        out[0] = '"';
-        return 1;
-    }
-    if (c == 0x2010 || c == 0x2011 || c == 0x2012 || c == 0x2013 || c == 0x2014 || c == 0x2212) {
-        out[0] = '-';
-        return 1;
-    }
-    spelled = cyrillic(c, word_start, &upper);
-    for (; spelled && *spelled; spelled++, n++)
-        out[n] = (unsigned char)(n == 0 && upper ? *spelled - 'a' + 'A' : *spelled);
-    return n;
-}
-
-static int is_letter(unsigned long c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0;
+    for (i = 0; i < PN_WB_GLYPH_RANGES; i++)
+        if (c >= pn_wb_glyphs[i][0] && c <= pn_wb_glyphs[i][1])
+            return c;
+    return c == 0x2BC ? 0x2019 : 0;
 }
 
 /* Decimal point, never comma: the 6WB distance font has no comma and the 6WA blanks the whole text. The phone's
- * UTF-8 goes out as ISO-8859-15 (6WB, see latin_text) or UTF-16BE (6WA), at most `limit` characters; control
- * characters are left out. */
+ * UTF-8 goes out as UTF-16BE, at most `limit` characters; control characters are left out, and on the 6WB what its
+ * font cannot draw (see font_char). */
 static void add_text(struct builder *b, unsigned handle, const char *value, int limit)
 {
     unsigned char data[3 + 4 * TEXT_LIMIT + 2], *at = data;
     const unsigned char *in = (const unsigned char *)value;
-    unsigned long before = ' ';
     int i = 0;
     put16(&at, handle);
-    *at++ = b->profile->utf16 ? 0 : 1;
+    *at++ = 0;                                          /* encoding 00: UTF-16BE */
     while (*in && i < limit) {
         unsigned long c = next_character(&in);
         if (c == ',')
             c = '.';
         if (c < 0x20 || c == 0x7F || c == 0xFFFD)
             continue;
-        if (!b->profile->utf16) {
-            unsigned char spelled[4];
-            int n = latin_text(c, !is_letter(before) && before != '\'' && before != 0x2019 && before != 0x2BC,
-                               spelled), k;
-            for (k = 0; k < n && i < limit; k++, i++)
-                *at++ = spelled[k];
-        } else if (c >= 0x10000) {
+        if (b->profile->font && !(c = font_char(c)))
+            continue;
+        if (c >= 0x10000) {
             put16(&at, (unsigned)(0xD800 + ((c - 0x10000) >> 10)));
             put16(&at, (unsigned)(0xDC00 + ((c - 0x10000) & 0x3FF)));
-            i++;
         } else {
             put16(&at, (unsigned)c);
-            i++;
         }
-        before = c;
+        i++;
     }
     *at++ = 0;
-    if (b->profile->utf16)
-        *at++ = 0;
+    *at++ = 0;
     add(b, TEXTAREA_SET_TEXT, data, (int)(at - data));
 }
 
@@ -210,6 +128,11 @@ static int on_hud(const struct pn_profile *p)
     return strcmp(p->name, "6wb") != 0;
 }
 
+static int is_6wa(const struct pn_profile *p)
+{
+    return strcmp(p->name, "6wa") == 0;
+}
+
 /* A point of the HUD picture kept where it draws: 6wb-hud 120 x 72; the 6WA drops a polygon with x < ~5. The
  * cluster's plane (221 x 158) takes the point as it is. */
 static void put_point(unsigned char **at, const struct pn_profile *p, int x, int y)
@@ -219,7 +142,7 @@ static void put_point(unsigned char **at, const struct pn_profile *p, int x, int
         put16(at, (unsigned)y & 0xFFFF);
         return;
     }
-    if (p->utf16) {
+    if (is_6wa(p)) {
         x = clamp(x, 6, 200);
         y = clamp(y, 0, 120);
     } else {
@@ -329,7 +252,7 @@ static void add_digits(struct builder *b, const struct pn_hint *hint)
     unsigned char data[4], *at;
     const unsigned char *in;
     int x = pn_layout.digits_x, y = pn_layout.digits_y, h = pn_layout.digits_size, i;
-    if (p->utf16)
+    if (is_6wa(p))
         x += 10;                        /* the 6WA's twin picture cuts at x 10: 0 is its visible edge */
     at = data; put16(&at, p->twin);
     add(b, REMOVE_ALL_ITEMS, data, 2);
@@ -838,15 +761,28 @@ const char *pn_arrow_text(int arrow)
     return arrow >= 0 && arrow < PN_ARROW_COUNT ? texts[arrow] : "?";
 }
 
-/* UTF-8 to Latin-1 for the HMI pad, at most `characters` characters; control characters and letters past U+00FF
- * become '?'. */
-static size_t latin1_text(char *out, size_t capacity, const char *text, int characters)
+/* UTF-8 for the HMI pad (the plugin sends it as a UTF-16 string: Cyrillic shows), at most `characters` characters;
+ * control characters and broken sequences are left out, a character that does not fit is not cut. */
+static size_t pad_text(char *out, size_t capacity, const char *text, int characters)
 {
     const unsigned char *in = (const unsigned char *)text;
     size_t n = 0;
-    while (*in && characters-- > 0 && n + 1 < capacity) {
+    while (*in && characters > 0) {
         unsigned long c = next_character(&in);
-        out[n++] = (char)(c < 0x20 || c == 0x7F || c > 0xFF ? '?' : c);
+        size_t size = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (c < 0x20 || c == 0x7F || c == 0xFFFD)
+            continue;
+        if (n + size >= capacity)
+            break;
+        if (size == 1) {
+            out[n++] = (char)c;
+        } else {
+            int shift = 6 * (int)(size - 1);
+            out[n++] = (char)((size == 2 ? 0xC0 : size == 3 ? 0xE0 : 0xF0) | (c >> shift));
+            while ((shift -= 6) >= 0)
+                out[n++] = (char)(0x80 | ((c >> shift) & 0x3F));
+        }
+        characters--;
     }
     out[n] = 0;
     return n;
@@ -854,26 +790,19 @@ static size_t latin1_text(char *out, size_t capacity, const char *text, int char
 
 void pn_tile(const struct pn_hint *hint, char *out, size_t capacity)
 {
-    char line[64], road[PN_TILE_ROOM + 1];
+    char whole[256], line[4 * PN_TILE_ROOM + 1];
     const char *picture;
-    size_t n;
     if (!hint) {
         snprintf(out, capacity, "none\nNo route\n");
         return;
     }
     picture = hint->camera ? "camera" : hint->exit ? "roundabout"
               : pn_arrow_names[hint->arrow >= 0 && hint->arrow < PN_ARROW_COUNT ? hint->arrow : 0];
-    n = latin1_text(line, sizeof line, hint->distance, PN_TILE_ROOM);
-    if (hint->unit && n + 1 < PN_TILE_ROOM)
-        n += (size_t)snprintf(line + n, sizeof line - n, " %s", hint->unit);
-    if (hint->road[0] && n + 2 < PN_TILE_ROOM && n + 2 < sizeof line) {
-        latin1_text(road, sizeof road, hint->road, PN_TILE_ROOM - (int)n - 2);
-        snprintf(line + n, sizeof line - n, "  %s", road);
-    }
-    line[PN_TILE_ROOM] = 0;
+    snprintf(whole, sizeof whole, "%s%s%s%s%s", hint->distance, hint->unit ? " " : "", hint->unit ? hint->unit : "",
+             hint->road[0] ? "  " : "", hint->road);
+    pad_text(line, sizeof line, whole, PN_TILE_ROOM);
     snprintf(out, capacity, "%s\n%s\n", picture, line);
 }
-
 void pn_tile_info(const struct pn_hint *hint, char *out, size_t capacity)
 {
     int n;

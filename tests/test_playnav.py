@@ -90,7 +90,7 @@ def python_hints(stream, chunk):
 
 
 class TileTest(unittest.TestCase):
-    """pn_tile: the main-menu tile's picture name and Latin-1 line (PlayNav 0.7.0)."""
+    """pn_tile: the main-menu tile's picture name and UTF-8 line (PlayNav 0.7.0; UTF-8 since 0.8.6)."""
 
     def tile(self, *arguments):
         return subprocess.run([BIN["core"], "tile", *arguments], check=True, stdout=subprocess.PIPE).stdout
@@ -109,11 +109,14 @@ class TileTest(unittest.TestCase):
         self.assertTrue(self.tile("0@2", "300", "m", "").startswith(b"roundabout\n300 m\n"))
         self.assertTrue(self.tile("camera", "1.2", "km", "").startswith(b"camera\n"))
 
-    def test_latin1_and_room(self):
-        line = self.tile("4", "1.2", "km", "Stra\u00dfe des 17. Juni \u0416").splitlines()[1]
-        self.assertEqual(line, "1.2 km  Stra\u00dfe des 1".encode("latin-1"))
-        self.assertLessEqual(len(self.tile("4", "1.2", "km", "\u0416" * 30).splitlines()[1]), 20)
-        self.assertIn(b"?", self.tile("4", "1", "km", "\u0416").splitlines()[1])
+    def test_utf8_and_room(self):
+        line = self.tile("4", "1.2", "km", "Stra\u00dfe des 17. Juni \u0416").splitlines()[1].decode()
+        self.assertEqual(line, "1.2 km  Stra\u00dfe des 1")
+        line = self.tile("4", "1", "km", "вул. Шевченка").splitlines()[1]
+        self.assertEqual(line.decode(), "1 km  вул. Шевченка")
+        self.assertEqual(len(self.tile("4", "1.2", "km", "\u0416" * 30).splitlines()[1].decode()), 20)
+        line = self.tile("4", "1", "km", "a\u0007\U0001F697b").splitlines()[1]
+        self.assertEqual(line.decode(), "1 km  a\U0001F697b")
 
 
 class Decoder(unittest.TestCase):
@@ -354,16 +357,17 @@ class Messages(unittest.TestCase):
                                  arguments_of(nav.show_messages("right", distance, unit, target)),
                                  (target, distance, unit))
 
-    def test_6wb_spells_what_it_has_no_letters_for(self):
-        """The 6WB text is ISO-8859-15: Cyrillic is transliterated (Ukrainian national, word-start forms), marks
-        outside Latin-9 are dropped, typographic quotes and dashes become ASCII, the rest is left out: never '?'."""
-        self.assertEqual(len(nav._LATIN_A), 128)
-        for text, spelled in (("вул. Шевченка", "vul. Shevchenka"), ("Київ", "Kyiv"),
-                              ("Європейська", "Yevropeiska"), ("Яр Участь", "Yar Uchast"),
-                              ("Під\u2019їзд", "Pid'izd"), ("Мар\u02bcяна", "Mariana"),
-                              ("Łódź \u2013 Česká", "Lódz - Ceská"), ("Straße €", "Straße €"),
-                              ("\U0001F697 \u0661A\u00a4", " A"), ("a?b", "a?b")):
-            self.assertEqual(nav.latin_text(text), spelled, text)
+    def test_6wb_shows_what_its_font_draws(self):
+        """The 6WB gets UTF-16: Cyrillic, Latin, Greek, Arabic and math signs as they are, the Ukrainian apostrophe
+        as U+2019, the rest (emoji, arrows, the hryvnia sign, the soft hyphen) left out: never '?'."""
+        cases = (("вул. Шевченка", "вул. Шевченка"), ("Ґудзик Євро", "Ґудзик Євро"),
+                 ("Мар\u02bcяна", "Мар\u2019яна"), ("Łódź \u2013 Česká", "Łódź \u2013 Česká"),
+                 ("\U0001F697 \u2190A\u00ad x\u20b4y", " A xy"), ("x\u2212\u0661", "x\u2212\u0661"),
+                 ("Straße € a?b", "Straße € a?b"))
+        for text, shown in cases:
+            self.assertEqual(nav.font_text(text), shown, text)
+        street = nav.show_messages("right", "150", "m", "cluster", "вул. Шевченка")[-2][2]
+        self.assertEqual(street, b"\x00\x1a\x00" + "вул. Шевченка".encode("utf-16-be") + b"\x00\x00")
         for target in nav.TARGETS:
             for unit in ("км", "Шщейяговашщейяговашщейя",
                          "a\u0007b\u007f", "\u2018x\u2019 \u201ey\u201c"):
@@ -1046,7 +1050,7 @@ class Daemon(unittest.TestCase):
         self.wait(lambda: self.sent() == [expected], "wrong street or HUD calls")
         self.link(maneuver_update(2, 2), route_update(2, distance="150"))
         self.wait(lambda: len(self.sent()) == 2, "old street still visible")
-        self.assertIn("0:210:001a0100 0:204:001a00", self.sent()[1])
+        self.assertIn("0:210:001a000000 0:204:001a00", self.sent()[1])
         self.link(route_update(2, state=2))
         self.wait(lambda: self.sent()[2:] == [arguments_of(nav.hide_messages("both", street=True))], "no clear")
 

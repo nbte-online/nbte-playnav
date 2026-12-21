@@ -86,7 +86,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.5"
+#define PN_VERSION "0.8.6"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
@@ -978,8 +978,8 @@ static int hook_is_on(void);
 /* tile.txt: the main-menu tile's picture and line (pn_tile), read by the plugin; written only on a change. */
 static void write_tile(const struct pn_hint *hint)
 {
-    static char last[96];
-    char text[96], path[200];
+    static char last[PN_TILE_BYTES];
+    char text[PN_TILE_BYTES], path[200];
     pn_tile(hint, text, sizeof text);
     if (!strcmp(text, last))
         return;

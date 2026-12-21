@@ -10,7 +10,7 @@ TARGET picks the display(s): cluster, hud, both (6WB, default both) or 6wa. Arro
 
 Profiles (handles, plane geometry, text encoding) differ per cluster generation:
   6WB      instance 0, nav area 0x17, distance/unit 0x1B/0x1C, plane 0x20 (0x1F is its hidden twin), 221 x 158 px,
-           text encoding 01 = ISO-8859-15 with one NUL.
+           text encoding 00 = UTF-16BE with 00 00, only what the 6WB font draws (WB_GLYPHS; see font_text).
   6WB HUD  instance 2, same handles, plane 120 x 72 px. Shown only with HUD navigation coded and selected.
   6WA      instance 0, frame 1, distance/unit 3/4, picture 5 (6 is its hidden twin), glyph box (20,-10)-(120,90)
            with a 4 px margin (car-tested 2026-12-10: the box (70,20)-(170,120) sat low right on the HUD; 50 px left
@@ -65,64 +65,47 @@ TEXT_LIMIT = 32    # TextareaSetText characters
 FILLED = 3         # ImageAddPolygon style
 
 
-# Cyrillic U+0410..U+044F, Ukrainian national transliteration (2010); the word-start forms are in _CYRILLIC_START
-_CYRILLIC = ["a", "b", "v", "h", "d", "e", "zh", "z", "y", "i", "k", "l", "m", "n", "o", "p",
-             "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "iu", "ia"]
-_CYRILLIC_START = {9: "y", 30: "yu", 31: "ya"}                      # Й Ю Я
-_CYRILLIC_MORE = {0x404: ("ie", "ye"), 0x454: ("ie", "ye"), 0x406: ("i", "i"), 0x456: ("i", "i"),
-                  0x407: ("i", "yi"), 0x457: ("i", "yi"), 0x401: ("io", "yo"), 0x451: ("io", "yo"),
-                  0x490: ("g", "g"), 0x491: ("g", "g")}               # (inside a word, at its start)
-# Latin Extended-A U+0100..U+017F without its marks
-_LATIN_A = ("AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOo"
-            "OoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs")
-_APOSTROPHES = ("'", "\u2019", "\u02bc")
+# What the 6WB text font draws (BO03 firmware in the emulator, 2026-12-21: every code point sent alone as UTF-16 to
+# the street field, the frame compared with '?' and blank). Ranges (first, last); the same font serves distance
+# and unit (its comma is blank there). In: Latin, Greek, Cyrillic with Ґ, Hebrew, Arabic, Devanagari, Thai, math
+# signs, super- and subscript digits. Not in: U+02BC, ₴, arrows, CJK, emoji.
+WB_GLYPHS = ((0x20, 0x7E), (0xA0, 0xAC), (0xAE, 0x17F), (0x18F, 0x18F), (0x192, 0x192), (0x1A0, 0x1A1), (0x1AF, 0x1B0),
+             (0x218, 0x21B), (0x237, 0x237), (0x2BB, 0x2BB), (0x2C6, 0x2C7), (0x2C9, 0x2C9), (0x2D8, 0x2DD),
+             (0x37E, 0x37E), (0x384, 0x38A), (0x38C, 0x38C), (0x38E, 0x3A1), (0x3A3, 0x3CE), (0x3D1, 0x3D1),
+             (0x3D5, 0x3D5), (0x400, 0x45F), (0x490, 0x493), (0x496, 0x497), (0x49A, 0x49D), (0x4A2, 0x4A3),
+             (0x4AE, 0x4B3), (0x4B6, 0x4BB), (0x4C0, 0x4C0), (0x4D8, 0x4D9), (0x4E2, 0x4E3), (0x4E8, 0x4E9),
+             (0x4EE, 0x4EF), (0x591, 0x5A1), (0x5A3, 0x5C4), (0x5D0, 0x5EA), (0x5F0, 0x5F4), (0x60C, 0x60F),
+             (0x61B, 0x61B), (0x61F, 0x61F), (0x621, 0x63A), (0x640, 0x655), (0x660, 0x6FF), (0x900, 0x956),
+             (0x958, 0x976), (0x979, 0x97F), (0xE01, 0xE3A), (0xE3F, 0xE5B), (0x2010, 0x2016), (0x2018, 0x2027),
+             (0x2030, 0x2031), (0x2039, 0x203A), (0x2044, 0x2044), (0x2070, 0x2070), (0x2074, 0x2079),
+             (0x207B, 0x207B), (0x2080, 0x2089), (0x20AC, 0x20AC), (0x2103, 0x2103), (0x2109, 0x2109),
+             (0x2116, 0x2116), (0x2122, 0x2122), (0x2126, 0x2126), (0x2153, 0x215F), (0x2202, 0x2202),
+             (0x2206, 0x2206), (0x220F, 0x220F), (0x2211, 0x2213), (0x2215, 0x2215), (0x2219, 0x221A),
+             (0x221E, 0x221E), (0x222B, 0x222B), (0x2248, 0x2248), (0x2260, 0x2260), (0x2264, 0x2265),
+             (0x2300, 0x2305), (0x2380, 0x238B), (0x25C4, 0x25C4), (0x25CA, 0x25CA), (0xFB01, 0xFB02),
+             (0xFB50, 0xFBB1), (0xFBD3, 0xFBFF), (0xFC5E, 0xFC62), (0xFDF2, 0xFDF2), (0xFE70, 0xFE74),
+             (0xFE76, 0xFEFC))
 
 
-def _latin_letter(c, word_start):
-    """ISO-8859-15 spelling of one character: itself, else without its marks, Cyrillic transliterated, typographic
-    quotes and dashes as ASCII, else nothing (never '?'). Twin of latin_text() in apps/playnav/src/pn_nav.c."""
+_WB_SUBSTITUTES = {"\u02bc": "\u2019"}
+
+
+def wb_glyph(c):
+    """True if the 6WB font draws the character."""
     code = ord(c)
-    if code < 0x80 or code >= 0xA0:
-        try:
-            c.encode("iso8859_15")
-            return c
-        except UnicodeEncodeError:
-            pass
-    if 0x100 <= code < 0x180:
-        return _LATIN_A[code - 0x100]
-    if code in (0x2018, 0x2019):
-        return "'"
-    if code in (0x201C, 0x201D, 0x201E):
-        return '"'
-    if code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2212):
-        return "-"
-    if 0x410 <= code < 0x450:
-        k = (code - 0x410) % 32
-        spelled = _CYRILLIC_START[k] if word_start and k in _CYRILLIC_START else _CYRILLIC[k]
-    elif code in _CYRILLIC_MORE:
-        spelled = _CYRILLIC_MORE[code][1 if word_start else 0]
-    else:
-        return ""                                   # the Ukrainian apostrophe U+02BC among them
-    upper = 0x400 <= code < 0x430 or code == 0x490
-    return spelled[:1].upper() + spelled[1:] if upper else spelled
+    return any(first <= code <= last for first, last in WB_GLYPHS)
 
 
-def _letter(c):
-    return "A" <= c <= "Z" or "a" <= c <= "z" or ord(c) >= 0xC0
+def font_text(value):
+    """What the 6WB shows of a text: every character its font draws as it is (Cyrillic, Latin, Greek), the
+    Ukrainian apostrophe U+02BC as U+2019; the rest (emoji, arrows, CJK) is left out, never '?'. Twin of
+    font_text() in apps/playnav/src/pn_nav.c."""
+    return "".join(c if wb_glyph(c) else _WB_SUBSTITUTES.get(c, "") for c in value)
 
 
-def latin_text(value):
-    """What the 6WB shows of a text: the ISO-8859-15 spelling of every character (see _latin_letter)."""
-    out, before = [], " "
-    for c in value:
-        out.append(_latin_letter(c, not _letter(before) and before not in _APOSTROPHES))
-        before = c
-    return "".join(out)
-
-
-def _latin9(value, limit=TEXT_LIMIT):
-    """Encoding 01: ISO-8859-15 + NUL, at most limit characters of the spelling."""
-    return b"\x01" + latin_text(value)[:limit].encode("iso8859_15") + b"\x00"
+def _wb16(value, limit=TEXT_LIMIT):
+    """Encoding 00 within the 6WB font: UTF-16BE of font_text + 00 00, at most limit characters."""
+    return b"\x00" + font_text(value)[:limit].encode("utf-16-be") + b"\x00\x00"
 
 
 def _utf16(value, limit=TEXT_LIMIT):
@@ -201,9 +184,9 @@ class Profile:
 
 PROFILES = {
     "6wb": Profile("6wb", hudterm.CLUSTER, area=0x17, distance=0x1B, unit=0x1C, street=0x1A, plane=0x20, twin=0x1F,
-                   encode=_latin9, transform=lambda points: list(points), emulated=True),
+                   encode=_wb16, transform=lambda points: list(points), emulated=True),
     "6wb-hud": Profile("6wb-hud", hudterm.HEAD_UP_DISPLAY, area=0x17, distance=0x1B, unit=0x1C, street=0x1A,
-                       plane=0x20, twin=0x1F, encode=_latin9, transform=_scale(0.45, dx=10), emulated=True),
+                       plane=0x20, twin=0x1F, encode=_wb16, transform=_scale(0.45, dx=10), emulated=True),
     "6wa": Profile("6wa", hudterm.CLUSTER, area=1, distance=3, unit=4, street=0, plane=5, twin=6,
                    encode=_utf16, transform=_fit(24, -6, 116, 86), emulated=False),
 }
@@ -248,19 +231,24 @@ def c_header():
                  '"%s"' % name for name in names), "",
              "struct pn_arrow { unsigned char count; short points[PN_ARROW_POINTS][2]; };",
              "struct pn_profile {", "    const char *name;",
-             "    unsigned char instance, utf16;                 /* utf16: text encoding 00, else 01 (ISO-8859-15) */",
+             "    unsigned char instance, font;            /* UTF-16BE text; font 1: only what the 6WB draws */",
              "    unsigned short area, distance, unit, street, plane, twin;",
              "    struct pn_arrow arrows[PN_ARROW_COUNT];", "};", "",
              "static const struct pn_profile pn_profiles[PN_PROFILE_COUNT] = {"]
+    glyphs = ["/* What the 6WB text font draws: code point ranges (first, last), see nbte.nav.WB_GLYPHS. */",
+              "#define PN_WB_GLYPH_RANGES %d" % len(WB_GLYPHS),
+              "static const unsigned short pn_wb_glyphs[PN_WB_GLYPH_RANGES][2] = {"]
+    pairs = ["{0x%X, 0x%X}" % pair for pair in WB_GLYPHS]
+    glyphs += ["    " + ", ".join(pairs[i:i + 6]) + "," for i in range(0, len(pairs), 6)] + ["};", ""]
     for profile in PROFILES.values():
         lines.append('    { "%s", %d, %d, 0x%X, 0x%X, 0x%X, 0x%X, 0x%X, 0x%X, {' % (
-            profile.name, profile.instance, profile.encode is _utf16, profile.area, profile.distance, profile.unit,
+            profile.name, profile.instance, profile.encode is _wb16, profile.area, profile.distance, profile.unit,
             profile.street, profile.plane, profile.twin))
         for name in names:
             points = profile.transform(ARROWS[name])
             lines.append("        { %d, { %s } }," % (len(points), ", ".join("{%d, %d}" % point for point in points)))
         lines.append("    } },")
-    lines += ["};", "", "/* Profiles of a target, by index into pn_profiles; -1 ends the list. */",
+    lines += ["};", ""] + glyphs + ["/* Profiles of a target, by index into pn_profiles; -1 ends the list. */",
               "struct pn_target { const char *name; signed char profiles[PN_PROFILE_COUNT + 1]; };",
               "static const struct pn_target pn_targets[] = {"]
     order = list(PROFILES)
