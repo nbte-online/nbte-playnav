@@ -24,10 +24,12 @@
 #include "bmw_pluginapp.hpp"
 #include "nbte_apps.hpp"
 #include "nbte_dev.hpp"
+#include "nbte_firmware.hpp"
+#include "nbte_hmiscan.hpp"
 #include "nbte_pad.hpp"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.8.3"
+#define PN_APP_VERSION "0.8.4"
 
 namespace {
 
@@ -37,7 +39,7 @@ const unsigned kActDigits = 113, kActReset = 114, kNoteModel = 127, kDigitsModel
 const char* const kLayoutDir = "/var/opt/playnav";
 const char* const kLayoutPath = "/var/opt/playnav/layout.conf";
 const long kPreviewS = 60;                       // the sample hint stays this long after the last touch
-const unsigned kActToggle = 41, kActMedia = 42;
+const unsigned kActToggle = 41, kActMedia = 42, kActRestart = 43;
 const unsigned kLineModel0 = 71, kLineCount = 7, kVersionModel = 78;
 const unsigned kButtonModel0 = 79, kButtonCount = 2;   // screen.txt lines 8..9: "Hints: on" etc. on the buttons (T41)
 const char* const kStateDir = "/dev/shmem/playnav";
@@ -141,6 +143,76 @@ void showStatus(bmw::PluginApp* app) {
     showLines(app, n > 0 && serverPid() ? text : "Hints on cluster\n\n\n\n\nStarting...\n");
 }
 
+// ---- BMW navigation guiding (NBT-211): the daemon's "yield" switch -------------------------------------------
+// The HMI keeps the head unit navigation's RG_GuidanceActive property (FBlock Navigation, the same value the
+// cluster is told) in a proxy object of class CPxyNavigation::CRG_GuidanceActive. Its status handler (vtable slot 6)
+// sets byte +0x60 when a status has arrived and stores the bool at +0x78. While it is 1 the BMW navigation draws
+// its own arrows on the cluster and HUD: the state file "yield" tells the daemon to keep out until it is 0 again.
+// Addresses from HmiMain3D of the 2026 ID5 build; on any other build the check fails and nothing is read.
+const nbte::FirmwareWord kGuidanceFirmware[] = {
+    {0x3819040, 0x0220eb20u},   // CRG_GuidanceActive vtable slot 6: its status handler
+    {0x0220eb20, 0xe92d4830u},  // the handler's first instruction
+    {0x0203364c, 0xe92d4830u},  // the bool reader it stores +0x78 with
+};
+const unsigned kGuidanceVtable[] = {0x3819028};
+const unsigned kGuidanceValid = 0x60, kGuidanceActive = 0x78, kGuidanceMax = 4;
+const long kGuidanceScanS[] = {10, 120, 600};   // seconds after the plugin start: scan (again) while none found
+int g_guidanceFirmware = -1;                     // -1 not checked, 0 other firmware, 1 known
+unsigned g_guidanceObjects[kGuidanceMax], g_guidanceCount, g_guidanceScans;
+long g_guidanceStart;                            // time() of the first check
+int g_guidanceShown = -1;                        // the "yield" file as last written: 1 present, 0 absent
+
+/* 1: the BMW navigation guides, 0: it does not, -1: not known (other firmware, no status yet, object gone). */
+int bmwGuidance() {
+    unsigned scans = sizeof kGuidanceScanS / sizeof kGuidanceScanS[0];
+    long now = (long)time(0);
+    if (!g_guidanceStart) g_guidanceStart = now;
+    if (g_guidanceFirmware < 0) {
+        unsigned bad = 0;
+        g_guidanceFirmware = nbte::firmwareMatches(kGuidanceFirmware, sizeof kGuidanceFirmware / sizeof
+                                                   kGuidanceFirmware[0], &bad) ? 1 : 0;
+        if (!g_guidanceFirmware) alog("BMW guidance: other firmware at %08x, not watched", bad);
+    }
+    if (g_guidanceFirmware != 1) return -1;
+    unsigned live = 0;
+    for (unsigned i = 0; i < g_guidanceCount; i++)
+        if (nbte::objectAlive(g_guidanceObjects[i], kGuidanceVtable, 1))
+            g_guidanceObjects[live++] = g_guidanceObjects[i];
+    g_guidanceCount = live;
+    if (!g_guidanceCount && g_guidanceScans < scans && now - g_guidanceStart >= kGuidanceScanS[g_guidanceScans]) {
+        g_guidanceScans++;              /* a scan of the HMI heap takes a few hundred ms: only these few times */
+        g_guidanceCount = nbte::findObjects(kGuidanceVtable, 1, g_guidanceObjects, kGuidanceMax);
+        alog("BMW guidance: scan %u found %u (%08x)", g_guidanceScans, g_guidanceCount,
+             g_guidanceCount ? g_guidanceObjects[0] : 0u);
+    }
+    int state = -1;
+    for (unsigned i = 0; i < g_guidanceCount; i++) {
+        const unsigned char* object = reinterpret_cast<const unsigned char*>(g_guidanceObjects[i]);
+        if (object[kGuidanceValid] != 1) continue;
+        if (object[kGuidanceActive] == 1) return 1;
+        state = 0;
+    }
+    return state;
+}
+
+/* The daemon reads "yield" (playnav.c): present while the BMW navigation guides. Written only on a change. */
+void watchGuidance() {
+    int guiding = bmwGuidance() == 1;
+    if (guiding == g_guidanceShown) return;
+    char path[128];
+    statePath(path, sizeof path, "yield");
+    if (guiding) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) return;
+        write(fd, "bmw-nav\n", 8);
+        close(fd);
+    } else if (unlink(path) != 0 && g_guidanceShown != -1) {
+        return;
+    }
+    if (g_guidanceShown != -1 || guiding) alog("BMW guidance: %s", guiding ? "on, hints give way" : "off");
+    g_guidanceShown = guiding;
+}
+
 // ---- polling (bmw::Runnable stand-in: vtable D1, D0, run) ------------------------------------------------------
 struct PollRunnable { void** vptr; };
 PollRunnable g_poll;
@@ -188,6 +260,7 @@ void pollRun(void*) {
     if (!app) { g_polling = false; return; }
     openOnRequest(app);
     pollTile(app);                               // the tile is on the home screen: kept fresh also when idle
+    watchGuidance();
     bool inUse = g_polls < kMaxPolls;
     if (inUse) { showStatus(app); ++g_polls; }
     app->post(reinterpret_cast<bmw::Runnable*>(&g_poll), inUse ? kPollMs : kIdlePollMs);
@@ -416,6 +489,21 @@ bool onMedia(void*, const bmw::Parcel&) {
     startPolling(g_live);
     return true;
 }
+// "Restart CarPlay" (NBT-211): the HMI may not signal mm-ipod, so the time of the press goes to a request file that
+// the iAP2 hook inside mm-ipod reads (pn_hook.c): it ends mm-ipod and the head unit starts a new CarPlay session.
+// Without the hook in mm-ipod (hints off, or the hook went in after CarPlay started) nothing reads it; the hook drops
+// a request older than 15 s, so a forgotten one never ends a later session.
+bool onRestart(void*, const bmw::Parcel&) {
+    char path[128], text[24];
+    statePath(path, sizeof path, "restart-carplay");
+    int n = snprintf(text, sizeof text, "%ld\n", (long)time(0));
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) { alog("restart CarPlay: %s not writable", path); return true; }
+    write(fd, text, (size_t)n);
+    close(fd);
+    alog("restart CarPlay asked");
+    return true;
+}
 bool onMainFocus(void*, const bmw::Parcel&) {
     setPreview(0);                               // back from Position on the HUD: the sample hint goes
     if (g_live) { ensureServer(); g_shown[0] = 0; showStatus(g_live); startPolling(g_live); }
@@ -433,6 +521,7 @@ bool appOnInit(bmw::PluginApp* self) {
     g_live = self;
     addAction(self, kActToggle, &onToggle);
     addAction(self, kActMedia, &onMedia);
+    addAction(self, kActRestart, &onRestart);
     bmw::ActionDelegate f;
     f.object = self;
     f.stub = &onMainFocus;

@@ -15,7 +15,8 @@ a synthetic stream; what was seen on a real car is in "Status" below.
 - Works on the car (2026-12-10, 0.5.2, 6WA cluster with HUD): CarPlay route hints on the cluster and the HUD.
 - Known on the car (0.6.0): no hints after a cold start until CarPlay reconnected, no track name on a 6WB cluster.
   Changes for both are in later versions, not yet rechecked on the car.
-- Not yet on the car: 0.8.2, where the arrow no longer covers the tachometer bar on a 6WA.
+- Not yet on the car: 0.8.2, where the arrow no longer covers the tachometer bar on a 6WA; 0.8.4: gives way to the
+  BMW navigation by itself, skips the start-of-route marker after a reroute, the "Restart CarPlay" row.
 
 ## The iAP2 hook
 
@@ -43,6 +44,16 @@ a wrapper script next to it (`LD_PRELOAD` + run the copy) and sets a path manage
 `/opt/conn/bin/carplay/mm-ipod`. All of it is in RAM: nothing is written to flash, and the link is gone after a
 restart of the head unit. It applies from `mm-ipod`'s next start (the next CarPlay connection). If CarPlay does
 not start with the hook, `playnav-qnx hook-off` or a restart of the head unit brings the stock state back.
+
+"Restart CarPlay" (0.8.4, the main screen): the HMI may not signal `mm-ipod`, so the row writes the time of the press
+to `/dev/shmem/playnav/restart-carplay`; the hook inside `mm-ipod` looks for it at most once a second, removes it and
+ends `mm-ipod` (SIGTERM), and the head unit starts a new CarPlay session as after reconnecting the phone. A request
+older than 15 s is only removed. Without the hook in `mm-ipod` (hints off, or the hook went in after CarPlay
+started) nothing reads it: reconnect the phone then. Not yet tried on a car.
+
+After a reroute the phone's list starts with a "start route" marker (iAP2 type 11) a few metres ahead. While it is at
+most 30 m away PlayNav shows the maneuver after it, with that maneuver's own distance from the marker; without that
+distance, or farther away, the marker itself (a straight arrow).
 
 What may still differ on another car or firmware: whether the copy runs from `/dev/shmem` (for that case the wrapper
 takes the binary from `/fs/sda0`), whether the driver writes its first packet with one `write()` (the hook
@@ -122,8 +133,9 @@ file instead of running it; `target=auto` then still asks a fake `hudsend` next 
 means `both`).
 State in `/dev/shmem/playnav/` (RAM): `stream`, `screen.txt`, `playnav.log`, `hook.log` (the hook's log), `hook/`
 (the wrapper and the copy of `mm-ipod`), `playnav.pid`, the `off` (hints off)
-and `media` (media list on) mirrors, `yield` (exists = the BMW navigation guides: PlayNav stays out; whatever knows
-that state creates it); `hud` exists while a hint is on the HUD (0.2.1: the `apps/hudtach` tachometer
+and `media` (media list on) mirrors, `yield` (exists = the BMW navigation guides: PlayNav stays out; 0.8.4: the PlayNav
+screen plugin inside the HMI creates and removes it from the HMI's own copy of the navigation's RG_GuidanceActive
+value, on the 2026 ID5 HMI build only: another build leaves it alone and says so in `playnav-app.log`); `hud` exists while a hint is on the HUD (0.2.1: the `apps/hudtach` tachometer
 gives way then; the `cluster` and `6wa` targets do not set it; 0.6.0: it holds `share` while our own digits are off,
 the tachometer keeps a thin rpm strip at the top of the 6WB HUD picture, and the arrow, roundabout and camera are drawn
 smaller below it; before the first hint PlayNav waits up to 2 s for the tachometer's `/dev/shmem/hudtach/yielded`
@@ -201,11 +213,10 @@ The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk
 ## Open questions
 
 - The first run of the hook on a new car: `hook-on` by hand, then read `/dev/shmem/playnav/hook.log`.
-- When the stock BMW navigation is guiding, it must win: PlayNav obeys the `yield` file, but nothing creates it on a
-  car yet. Known signs of the stock navigation (a distance-bar value ending in 00, `c07 00 26 00 17 02` to the HUD,
-  a burst of another client's picture calls) were seen from inside the HMI process; whether a separate DSI client
-  sees them is the first thing to check: `sleep 600 | hudsend -v -s 0,2` left idle during a BMW route traces every event it
-  gets.
+- When the stock BMW navigation is guiding, it must win: since 0.8.4 the plugin reads the HMI's copy of the
+  navigation's RG_GuidanceActive value (the one the cluster gets too) and creates `yield`. The emulator has no
+  navigation, so only "object found, not guiding" is tested there; the first BMW route on a car must show
+  `BMW guidance: on, hints give way` in `/dev/shmem/playnav-app.log` and the hint gone from the cluster.
 - `stale_s=60`, `grace_s=8`, `wait_s=3` and the "route guidance" threshold (5 s) are guesses, to be tuned on a car.
 - The route state and lane parameter numbers (route state 1, lane index 16, lanes showing 18; 0x5204: index 1,
   LaneInformation 2 with position 0, status 1, angles 2, highlight 3) are second-hand, like the rest.

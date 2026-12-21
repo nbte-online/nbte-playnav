@@ -145,6 +145,28 @@ class Decoder(unittest.TestCase):
             expected = ARROW_TEXT[iap2.arrow_of(type_, angle)]
             self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected, (type_, angle))
 
+    def test_start_marker_close_by_gives_way_to_the_next_maneuver(self):
+        # after a reroute the list starts with "start route" (type 11) a few metres ahead: within 30 m the next
+        # maneuver is shown with its own distance from the marker (ManeuverUpdate 6/7); farther, or without that
+        # distance, the marker itself
+        def stream(distance, unit, between=True, second=True):
+            start = [(1, bytes([0, 7])), (3, bytes([11])), (4, b"Start\0")]
+            turn = [(1, bytes([0, 8])), (3, bytes([2])), (4, b"Main St\0")]
+            if between:
+                turn += [(6, b"0,4\0"), (7, bytes([0]))]
+            route = [(11, distance.encode() + b"\0"), (12, bytes([unit])),
+                     (13, bytes([0, 7, 0, 8]) if second else bytes([0, 7]))]
+            return (iap2.link_packet(iap2.control_message(0x5202, start), 1)
+                    + iap2.link_packet(iap2.control_message(0x5202, turn), 2)
+                    + iap2.link_packet(iap2.control_message(0x5201, route), 3))
+        cases = [(("20", 2), "right 0,4 km|Main St"), (("30", 2), "right 0,4 km|Main St"),
+                 (("0.02", 0), "right 0,4 km|Main St"), (("90", 4), "right 0,4 km|Main St"),
+                 (("40", 2), "straight 40 m|Start"), (("0,1", 0), "straight 0,1 km|Start"),
+                 (("20", 2, False), "straight 20 m|Start"), (("20", 2, True, False), "straight 20 m|Start")]
+        for args, expected in cases:
+            data = stream(*args)
+            self.assertEqual(core("decode", len(data), stdin=data).strip(), expected, args)
+
     def test_roundabout_exit_number_and_angle(self):
         # (type, angle) -> what decode prints: RoundaboutExit1..19 are types 28..46; without an angle the arrow's
         cases = [((28, 90), "right@1:90"), ((29, 0), "straight@2:0"), ((30, -90), "left@3:-90"),
@@ -1280,6 +1302,28 @@ class Hook(unittest.TestCase):
         self.driver.wait()
         self.phone.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_restart_request_ends_the_process(self):
+        # "Restart CarPlay": a fresh request (the time of the press) next to the stream ends mm-ipod with SIGTERM at
+        # its next read() or write(); an old one is only removed
+        os.makedirs(os.path.dirname(self.stream_path), exist_ok=True)
+        request = os.path.join(os.path.dirname(self.stream_path), "restart-carplay")
+        with open(request, "w") as f:
+            f.write("%d\n" % (time.time() - 100))
+        self.command("w " + bytes([0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10]).hex())
+        self.assertFalse(os.path.exists(request))
+        self.assertIsNone(self.driver.poll())
+        with open(request, "w") as f:
+            f.write("%d\n" % time.time())
+        time.sleep(1.1)                                     # looked for at most once a second
+        self.driver.stdin.write(b"w ff\n")
+        self.driver.stdin.flush()
+        self.assertEqual(self.driver.wait(5), -signal.SIGTERM)
+        self.assertFalse(os.path.exists(request))
+        with open(os.path.join(self.dir, "hook.log")) as f:
+            log = f.read()
+        self.assertRegex(log, r"restart request 10[01] s old, dropped")
+        self.assertIn("restart requested", log)
 
     def command(self, line):
         self.driver.stdin.write(line.encode() + b"\n")

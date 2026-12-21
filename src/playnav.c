@@ -59,7 +59,7 @@
  *   media  exists = the media list is switched on (the screen's second button; media=on sets the initial default)
  *   hud    exists = a hint is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
  *   yield  exists = the BMW navigation guides on the cluster: PlayNav hides its hint and stays out until it is
- *          gone (whatever knows the BMW navigation state creates it; PlayNav only reads it)
+ *          gone (the screen plugin creates it from the HMI's RG_GuidanceActive value; the daemon only reads it)
  *   displays  target=auto: the target found (delete it and restart PlayNav to look again)
  *   hold   exists = screen.txt is left alone (tools/screen_review.py in the emulator; nothing creates it on a car)
  * The stream file is emptied once it is read to its end and has grown past 256 KB: read to the end once more just
@@ -86,7 +86,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.3"
+#define PN_VERSION "0.8.4"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */

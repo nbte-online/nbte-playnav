@@ -22,6 +22,8 @@
 #define MANEUVER_INDEX 1
 #define MANEUVER_TYPE  3
 #define ROAD_AFTER     4
+#define BETWEEN_TEXT   6           /* distance from the maneuver before, display string */
+#define BETWEEN_UNIT   7
 #define EXIT_ANGLE     11
 /* LaneGuidanceInformation parameters; a LaneInformation is a parameter list of its own */
 #define LANE_SET_INDEX   1
@@ -195,6 +197,7 @@ static struct pn_maneuver *maneuver_slot(struct pn_session *session, unsigned in
     memset(slot, 0, sizeof *slot);
     slot->used = 1;
     slot->index = index;
+    slot->between_unit = -1;
     return slot;
 }
 
@@ -248,6 +251,9 @@ static void apply_route_update(struct pn_session *session, const unsigned char *
             session->have_list = size >= 2;
             if (session->have_list)
                 session->current = u16(data);
+            session->has_next = size >= 4;
+            if (session->has_next)
+                session->next = u16(data + 2);
             break;
         }
     }
@@ -303,6 +309,12 @@ static void apply_maneuver_update(struct pn_session *session, const unsigned cha
             break;
         case ROAD_AFTER:
             text(maneuver->road, sizeof maneuver->road, data, size);
+            break;
+        case BETWEEN_TEXT:
+            text(maneuver->between, sizeof maneuver->between, data, size);
+            break;
+        case BETWEEN_UNIT:
+            maneuver->between_unit = (int)number(data, size);
             break;
         }
     }
@@ -545,26 +557,64 @@ void pn_feed(struct pn_session *session, const unsigned char *data, int length)
     }
 }
 
-int pn_hint(const struct pn_session *session, struct pn_hint *hint)
+static const struct pn_maneuver *find_maneuver(const struct pn_session *session, unsigned index)
 {
     int i;
+    for (i = 0; i < PN_MANEUVERS; i++)
+        if (session->maneuvers[i].used && session->maneuvers[i].index == index)
+            return &session->maneuvers[i];
+    return 0;
+}
+
+/* The phone's distance text in metres (decimal point or comma), -1 when it is no number or the unit is unknown. */
+static long metres(const char *distance, int unit)
+{
+    static const long milli_per_unit[] = { 1000000, 1609344, 1000, 914, 305 };   /* g_units order */
+    long whole = 0, fraction = 0, scale = 1;
+    const char *c = distance;
+    if (unit < 0 || unit >= UNIT_COUNT || *c < '0' || *c > '9')
+        return -1;
+    for (; *c >= '0' && *c <= '9' && whole < 1000000; c++)
+        whole = whole * 10 + (*c - '0');
+    if (*c == '.' || *c == ',')
+        for (c++; *c >= '0' && *c <= '9' && scale < 1000; c++) {
+            fraction = fraction * 10 + (*c - '0');
+            scale *= 10;
+        }
+    return (whole * milli_per_unit[unit] + fraction * milli_per_unit[unit] / scale) / 1000;
+}
+
+int pn_hint(const struct pn_session *session, struct pn_hint *hint)
+{
+    const struct pn_maneuver *maneuver, *next;
+    const char *distance;
+    int unit;
     if (!session->have_list || session->unit < 0 || session->unit >= UNIT_COUNT || !session->distance[0])
         return 0;
-    for (i = 0; i < PN_MANEUVERS; i++) {
-        const struct pn_maneuver *maneuver = &session->maneuvers[i];
-        if (!maneuver->used || maneuver->index != session->current)
-            continue;
-        if (!maneuver->has_type)
-            return 0;
-        hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
-        hint->exit = pn_exit_of(maneuver->type);
-        hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);
-        snprintf(hint->distance, sizeof hint->distance, "%s", session->distance);
-        hint->unit = g_units[session->unit];
-        snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
-        return 1;
+    maneuver = find_maneuver(session, session->current);
+    if (!maneuver || !maneuver->has_type)
+        return 0;
+    distance = session->distance;
+    unit = session->unit;
+    /* After a reroute the list starts with a start-of-route marker a few metres ahead: its arrow says nothing. Within
+     * PN_START_SKIP_M the next maneuver is shown, with its own distance from the marker, when the phone sent both. */
+    next = session->has_next ? find_maneuver(session, session->next) : 0;
+    if (maneuver->type == PN_START_ROUTE && next && next->has_type && next->between[0] && next->between_unit >= 0
+        && next->between_unit < UNIT_COUNT) {
+        long away = metres(session->distance, session->unit);
+        if (away >= 0 && away <= PN_START_SKIP_M) {
+            maneuver = next;
+            distance = next->between;
+            unit = next->between_unit;
+        }
     }
-    return 0;
+    hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
+    hint->exit = pn_exit_of(maneuver->type);
+    hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);
+    snprintf(hint->distance, sizeof hint->distance, "%s", distance);
+    hint->unit = g_units[unit];
+    snprintf(hint->road, sizeof hint->road, "%s", maneuver->road);
+    return 1;
 }
 
 int pn_unknown_maneuver(const struct pn_session *session, int *type, char *out, size_t capacity)

@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.4",
+  "sha256": "4463c7c4afd7ffdf77f58ac9ed19c252c4ac52c60a548494c788712302c0dfe8",
+  "bytes": 244975,
+  "files": 10,
+  "released": "2026-12-21",
+  "notes": [
+    "Hints give way to the BMW navigation; the start marker after a reroute shows the next turn; Restart CarPlay row"
+  ],
+  "requires": [],
+  "commit": "05a9e584cc094e87e862503ced49a82e7a97d8a2"
+}

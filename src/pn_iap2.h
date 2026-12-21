@@ -45,6 +45,8 @@ struct pn_maneuver {
     int has_type, type;
     int has_angle, exit_angle;     /* degrees clockwise from straight ahead */
     char road[PN_TEXT_BYTES];      /* road after the maneuver */
+    char between[PN_DISTANCE_BYTES];   /* distance from the maneuver before it: the phone's text, "" not sent */
+    int between_unit;              /* its unit as DISTANCE_TO_MANEUVER_UNIT, -1 not sent */
     char params[PN_PARAMS_BYTES];  /* its last ManeuverUpdate: "id=hex" for numbers, "id:Nb" for longer (texts) */
 };
 
@@ -92,6 +94,8 @@ struct pn_session {
     int pending_length;
     int have_list;                 /* the phone named a current maneuver */
     unsigned current;              /* its index */
+    int has_next;                  /* the list names a maneuver after the current one */
+    unsigned next;                 /* its index */
     int unit;                      /* -1 unknown */
     char distance[PN_DISTANCE_BYTES];
     struct pn_maneuver maneuvers[PN_MANEUVERS];
@@ -121,6 +125,9 @@ void pn_session_init(struct pn_session *session);
 
 /* Takes phone-to-accessory bytes in any pieces. */
 void pn_feed(struct pn_session *session, const unsigned char *data, int length);
+
+#define PN_START_ROUTE  11        /* iAP2 maneuver type "start route": the marker at the start of a new route */
+#define PN_START_SKIP_M 30        /* a start marker this close (metres) gives way to the maneuver after it */
 
 /* 1 and the hint to show now, or 0: nothing to show or the current maneuver is not known yet. Never guessed. */
 int pn_hint(const struct pn_session *session, struct pn_hint *hint);

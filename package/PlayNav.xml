@@ -74,6 +74,7 @@
           <button id="303" action="42" model="80" text="Track on cluster on / off" />
           <button id="305" action="15" text="Position on the HUD" />
           <button id="304" action="14" text="Status" />
+          <button id="306" action="43" text="Restart CarPlay" />
           <button id="302" action="13" text="How it works" />
           <label id="378" model="78" text="PlayNav"><properties><property id="2" value="false"/></properties></label>
         </components>

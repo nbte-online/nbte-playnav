@@ -17,6 +17,10 @@
  *                       know the guidance messages and leaks a buffer on every one of them.
  *                       Link synchronisation and NowPlayingUpdate (0x5001) packets are copied to the stream as well
  *                       and go to the driver unchanged.
+ * Restart (PlayNav 0.8.4): the PlayNav screen's "Restart CarPlay" writes the time of the press to the restart request;
+ * the HMI may not signal mm-ipod, so the hook looks for that file at most once a second from mm-ipod's own read() and
+ * write() calls and, when it is at most RESTART_FRESH_S old, removes it and ends mm-ipod with SIGTERM: the head
+ * unit starts a new CarPlay session, as after reconnecting the phone. An older request is only removed.
  * Everything else passes through byte for byte. If the phone rejects the changed identification, the library stops
  * changing anything until the process ends.
  *
@@ -25,6 +29,7 @@
  *
  * Environment:  PNHOOK_STREAM  the stream file (default /dev/shmem/playnav/stream)
  *               PNHOOK_LOG     the log, at most 64 KB (default /dev/shmem/playnav/hook.log)
+ *               PNHOOK_RESTART the restart request (default: "restart-carplay" next to the stream file)
  *               PNHOOK_RETRY_S seconds before StartRouteGuidanceUpdates goes again when not acknowledged (default 2)
  *
  * -DPN_HOOK_TEST (host tests, tests/hook_host.c): the entry points are pn_hook_read() / pn_hook_write() and the real
@@ -81,6 +86,9 @@ static volatile int g_ready;         /* 0 not set up, 1 setting up, 2 ready */
 
 static char g_stream[200] = "/dev/shmem/playnav/stream";
 static char g_log[200] = "/dev/shmem/playnav/hook.log";
+static char g_restart[220];                /* "" until set_up: next to the stream unless PNHOOK_RESTART names it */
+#define RESTART_FRESH_S 15
+#define RESTART_EVERY_MS 1000
 
 /* The link, shared by the reading and the writing thread: plain numbers, each written by one side. */
 static volatile int g_fd = -1;               /* the transport */
@@ -253,6 +261,13 @@ static void set_up(void)
         g_retry_s = strtol(value, 0, 10);
     if ((value = getenv("PNHOOK_LOG")) != 0 && *value && strlen(value) < sizeof g_log)
         snprintf(g_log, sizeof g_log, "%s", value);
+    if ((value = getenv("PNHOOK_RESTART")) != 0 && *value && strlen(value) < sizeof g_restart) {
+        snprintf(g_restart, sizeof g_restart, "%s", value);
+    } else {
+        const char *slash = strrchr(g_stream, '/');
+        int folder = slash ? (int)(slash - g_stream) : 0;
+        snprintf(g_restart, sizeof g_restart, "%.*s%srestart-carplay", folder, g_stream, slash ? "/" : "");
+    }
     if (real_read && real_write) {
         g_ready = 2;
         hook_log("pnhook: loaded, pid %d", (int)getpid());
@@ -773,6 +788,48 @@ static ssize_t down_read(int fd, u8 *buffer, size_t n)
     }
 }
 
+/* ---- the restart request ----------------------------------------------------------------------------------------- */
+/* Called from every read() and write() of mm-ipod; opens the request file at most once a RESTART_EVERY_MS. */
+static void check_restart(void)
+{
+    static long last_ms = -1;
+    static volatile int busy;
+    char text[32];
+    long ms = monotonic_ms(), asked, now;
+    int fd, got, saved = hook_errno;
+    if (g_ready != 2 || !g_restart[0] || (last_ms >= 0 && ms - last_ms < RESTART_EVERY_MS && ms >= last_ms))
+        return;
+    if (__sync_lock_test_and_set(&busy, 1))  /* another thread of mm-ipod looks right now */
+        return;
+    last_ms = ms;
+    fd = open(g_restart, O_RDONLY);
+    if (fd < 0) {
+        hook_errno = saved;                  /* the driver's errno is left as its own call set it */
+        __sync_lock_release(&busy);
+        return;
+    }
+    got = (int)real_read(fd, text, sizeof text - 1);
+    close(fd);
+    text[got > 0 ? got : 0] = 0;
+    asked = strtol(text, 0, 10);
+    now = (long)time(0);
+    if (unlink(g_restart) != 0) {
+        hook_log("pnhook: restart request not removable, restart switched off");
+        g_restart[0] = 0;                    /* never end mm-ipod again and again for one request */
+        hook_errno = saved;
+        __sync_lock_release(&busy);
+        return;
+    }
+    hook_errno = saved;
+    __sync_lock_release(&busy);
+    if (asked <= 0 || now - asked > RESTART_FRESH_S || asked - now > RESTART_FRESH_S) {
+        hook_log("pnhook: restart request %ld s old, dropped", now - asked);
+        return;
+    }
+    hook_log("pnhook: restart requested: mm-ipod ends, CarPlay starts again");
+    kill(getpid(), 15);                      /* SIGTERM, the same number on QNX */
+}
+
 /* ---- the two functions mm-ipod calls ------------------------------------------------------------------------- */
 #ifdef PN_HOOK_TEST
 #define HOOK_READ pn_hook_read
@@ -803,6 +860,7 @@ ssize_t HOOK_READ(int fd, void *buffer, size_t n)
         hook_errno = HOOK_ENOSYS;
         return -1;
     }
+    check_restart();
     if (fd < 0 || fd != g_fd || !n || !buffer)
         return real_read(fd, buffer, n);
     lock(&g_down_lock);
@@ -819,6 +877,7 @@ ssize_t HOOK_WRITE(int fd, const void *data, size_t n)
         hook_errno = HOOK_ENOSYS;
         return -1;
     }
+    check_restart();
     if (fd < 0 || !n || !data)
         return real_write(fd, data, n);
     if (fd != g_fd) {
