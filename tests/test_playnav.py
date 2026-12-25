@@ -922,6 +922,20 @@ class Daemon(unittest.TestCase):
         os.unlink(os.path.join(self.state, "media"))
         self.wait(lambda: self.sent()[1:] == ["-H ca@102 " + list_line(None)], "the switch did not clear the list")
 
+    def test_media_updates_without_a_title_are_counted_on_the_screen(self):
+        self.start(media="on")
+        self.wait(lambda: "Media list: on, no track" in self.screen(), "no line before the first update")
+        self.feed(iap2.link_packet(iap2.now_playing_message("", "", 0, 4, iap2.PLAYING), 0))
+        self.wait(lambda: "Media list: no track, updates: 1" in self.screen(), "the update is not counted")
+
+    def test_media_list_failure_is_named_on_the_screen_and_logged_once(self):
+        self.start(media="on", sink="")
+        self.feed(iap2.link_packet(iap2.now_playing_message("Autobahn", "Kraftwerk", 0, 4, iap2.PLAYING), 0))
+        self.wait(lambda: "Media list: not sent (-1)" in self.screen(), "the failure is not on the screen")
+        time.sleep(3.5)                                                     # one more try
+        with open(os.path.join(self.state, "playnav.log")) as log:
+            self.assertEqual(log.read().count("media list: hudsend did not run"), 1)
+
     def fake_hudsend(self, cluster_6wb, cluster_6wa=3, hud=3):
         """A hudsend in the plugin dir that answers the target=auto probes with these exit codes (0 answered,
         1 refused, 3 no answer) and logs its arguments; the hints themselves still go to the sink."""
@@ -989,6 +1003,27 @@ class Daemon(unittest.TestCase):
         self.fake_hudsend(cluster_6wb=0, hud=0)                             # the displays woke up
         self.wait(lambda: len(self.sent()) == 1, "no arrow once the displays answered")
         self.assertEqual(self.displays(), "both")
+
+    def test_auto_finds_a_cluster_that_woke_up_after_the_hud(self):
+        self.fake_hudsend(cluster_6wb=3, hud=0)
+        self.start(target="auto", detect_s=1)
+        self.wait(lambda: self.displays() == "hud", "the HUD was not found")
+        self.fake_hudsend(cluster_6wb=0, hud=0)
+        self.wait(lambda: self.displays() == "both", "the cluster was not asked again")
+
+    def test_auto_asks_for_a_missing_hud_only_a_few_times(self):
+        self.fake_hudsend(cluster_6wb=0, hud=3)
+        self.start(target="auto", detect_s=1)
+        self.wait(lambda: len(self.probed()) == 6, "not asked twice more")
+        time.sleep(2.5)
+        self.assertEqual(len(self.probed()), 6)
+
+    def test_auto_checks_a_saved_hud_only_result(self):
+        self.fake_hudsend(cluster_6wb=0, hud=0)
+        with open(os.path.join(self.state, "displays"), "w") as out:
+            out.write("hud")
+        self.start(target="auto", detect_s=1)
+        self.wait(lambda: self.displays() == "both", "the saved result was not checked")
 
     def test_auto_uses_the_displays_found_last_time(self):
         self.fake_hudsend(cluster_6wb=3, hud=3)

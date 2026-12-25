@@ -29,7 +29,7 @@
 #include "nbte_pad.hpp"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.8.6"
+#define PN_APP_VERSION "0.8.8"
 
 namespace {
 
@@ -180,7 +180,7 @@ int bmwGuidance() {
             g_guidanceObjects[live++] = g_guidanceObjects[i];
     g_guidanceCount = live;
     if (!g_guidanceCount && g_guidanceScans < scans && now - g_guidanceStart >= kGuidanceScanS[g_guidanceScans]) {
-        g_guidanceScans++;              /* a scan of the HMI heap takes a few hundred ms: only these few times */
+        g_guidanceScans++;              /* a scan of the HMI heap takes over a second: only these few times */
         g_guidanceCount = nbte::findObjects(kGuidanceVtable, 1, g_guidanceObjects, kGuidanceMax);
         alog("BMW guidance: scan %u found %u (%08x)", g_guidanceScans, g_guidanceCount,
              g_guidanceCount ? g_guidanceObjects[0] : 0u);
@@ -519,6 +519,7 @@ void addAction(bmw::PluginApp* self, unsigned id, bool (*stub)(void*, const bmw:
 
 bool appOnInit(bmw::PluginApp* self) {
     g_live = self;
+    g_polling = false;                           // a hot reload keeps the statics, not the posted poll
     addAction(self, kActToggle, &onToggle);
     addAction(self, kActMedia, &onMedia);
     addAction(self, kActRestart, &onRestart);

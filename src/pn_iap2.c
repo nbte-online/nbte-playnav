@@ -646,6 +646,7 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
             unit = next->between_unit;
         }
     }
+    memset(hint, 0, sizeof *hint);   /* the caller's is on its stack: a left-over `camera` drew every turn as one */
     hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
     hint->exit = pn_exit_of(maneuver->type);
     hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);

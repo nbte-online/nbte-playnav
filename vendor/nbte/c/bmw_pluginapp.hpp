@@ -174,14 +174,26 @@ enum { kPropEnabled = 1, kPropSelectable = 2, kPropVisible = 3, kPropBusy = 8 };
 
 const size_t kPluginAppStorage = 0x200;
 
-// PNG bytes for a raImageModel (image component). The size of bmw::Image is not known from the ABI: construct it in
-// place into a generous heap block (see makeImage in apps that use it) and keep the bytes alive until the next update,
-// the object may only reference them.
+// The byte buffer inside Image: { vptr; data; position; size; heap; growth step }, 0x18 bytes (constructor 0xa314).
+class BufferStream {
+public:
+    ~BufferStream();                                                                // _ZN3bmw12BufferStreamD1Ev
+private:
+    unsigned char m_storage[0x18];
+};
+
+// PNG bytes for a raImageModel (image component). The constructor (0xb8e4) copies the bytes into m_stream, so the
+// caller may free them at once; without the destructor every picture stays in the HMI's memory. The constructor leaves
+// m_flag unset: build the object in zeroed storage (nbte::showPng does).
 class Image {
 public:
     Image(const unsigned char* data, unsigned size);                                // _ZN3bmw5ImageC1EPKhj
+private:
+    BasicString<char> m_name;
+    BufferStream m_stream;
+    bool m_flag;
 };
-const unsigned kImageStorage = 256;
+typedef char ImageSizeCheck[sizeof(void*) != 4 || sizeof(Image) == 0x20 ? 1 : -1];
 
 // TextDB / ImageDB references for textIdModel / imageIdModel (manifest TextDBFile / ImageDBFile). Both derive from
 // bmw::ID = { u32 id; u32 kind } (ID::ID(unsigned, unsigned) 0xb584); the one-argument constructors set kind 40

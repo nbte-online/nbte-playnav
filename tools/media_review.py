@@ -68,7 +68,7 @@ def main(argv):
             guest.ssh("rm -f %s/chunk %s/media" % (STATE, STATE), capture=True)
             restart_daemon()                                                # stopping also clears the list
     if golden:
-        tiles.check(screens.column(pictures), golden, out)
+        tiles.check(screens.column(pictures), golden, out, page_height=pictures[0][1])
     else:
         tiles.save(out, screens.column(pictures))
 

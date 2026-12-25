@@ -1,0 +1,13 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.7",
+  "sha256": "8bae99eda4a8e4be52e022443033b6debd7772fd247f4d7a518031f3c4b6f982",
+  "bytes": 248821,
+  "files": 10,
+  "released": "2026-12-23",
+  "notes": [
+    "A turn could show as a speed camera on the cluster and HUD: fixed"
+  ],
+  "requires": [],
+  "commit": "f4bb7d1e583457bc7ce121856de95331c18b4309"
+}

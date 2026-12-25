@@ -27,7 +27,7 @@ PICTURE_CASES = [("straight", "800 m  Main St"), ("slight_right", "350 m  Long A
                  ("slight_left", "1.2 km  Ring Rd"), ("left", "50 m  Elm St"), ("uturn", "400 m"),
                  ("roundabout", "300 m  A3"), ("camera", "500 m"), ("none", "No route")]
 PROBES = [("right", "999 m  Probe"), ("left", "1 m  Probe")]
-PAD_ENTRY_HINT = 6                      # the pad's entry in Options > Contents of main menu; only a first guess
+PAD_ENTRY_HINT = 5                      # the pad's entry in Options > Contents of main menu; only a first guess
 ARROW_BOX = (120, 60, 280, 200)         # where the large picture of the 395 x 462 Not_Pad tile is drawn
 LIT = 160                               # a white arrow pixel; the tile background stays far below
 

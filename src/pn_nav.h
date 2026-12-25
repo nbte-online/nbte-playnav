@@ -56,6 +56,8 @@ struct pn_view {
     const char *last_result;       /* "" before the first send */
     int media;                     /* the media list is switched on */
     const struct pn_track *track;  /* the track the phone plays now, or 0 */
+    unsigned long playing_messages;    /* now playing updates read from the phone */
+    int media_error;               /* the last media list was not sent: hudsend's exit code, -1 did not run; 0 sent */
     const struct pn_lane_set *lanes;   /* the lane row now, or 0 */
     const char *note;              /* why the hint is held or hidden ("rerouting", "BMW nav"), or "" */
     int hook;                      /* the iAP2 hook: 1 on, 0 off, -1 not known */

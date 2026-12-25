@@ -65,9 +65,10 @@ int main(int argc, char **argv)
         pn_session_init(&session);
         while ((got = fread(chunk, 1, size, stdin)) > 0) {
             pn_feed(&session, chunk, (int)got);
+            memset(&hint, 0x5a, sizeof hint);   /* the daemon's hint is on the stack: pn_hint must set every field */
             if (pn_hint(&session, &hint))
-                printf("%s%s %s %s|%s\n", pn_arrow_text(hint.arrow), exit_note(&hint), hint.distance, hint.unit,
-                       hint.road);
+                printf("%s%s%s %s %s|%s\n", hint.camera ? "camera " : "", pn_arrow_text(hint.arrow), exit_note(&hint),
+                       hint.distance, hint.unit, hint.road);
             else
                 printf("-\n");
         }
@@ -192,6 +193,8 @@ int main(int argc, char **argv)
         track.index = (unsigned long)strtol(argv[11], 0, 10);
         track.count = (unsigned long)strtol(argv[12], 0, 10);
         view.track = track.title[0] ? &track : 0;
+        view.playing_messages = 0;
+        view.media_error = 0;
         if (argc == 18) {
             fill_hint(&hint, argv + 13);
             snprintf(hint.road, sizeof hint.road, "%s", argv[16]);

@@ -1,0 +1,15 @@
+{
+  "name": "PlayNav",
+  "version": "0.8.8",
+  "sha256": "ac1c7be02fa31bfdfd95966301109c647f11556a514655c504d8e1603b013b2e",
+  "bytes": 249592,
+  "files": 10,
+  "released": "2026-12-25",
+  "notes": [
+    "A display that answers late is asked again, so hints no longer stay on the HUD alone after a slow start",
+    "The screen says why the track is not on the instrument cluster",
+    "Safer start: a memory page freed by the menus no longer crashes them"
+  ],
+  "requires": [],
+  "commit": "07f246a3628239adc5b734056680eda19830d2e9"
+}

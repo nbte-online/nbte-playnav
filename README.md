@@ -107,7 +107,8 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
   says "Phone: no data, hook off" when the hook is not on.
 - Media list (0.2.0, off by default): the daemon reads NowPlayingUpdate from the same stream and keeps the cluster
   list (KIList, FBlock 0xCA) in step with the track: it shows neighbouring tracks once they have played, otherwise
-  "title / n/N artist". Details and open questions — `docs/media-list-carplay-cluster.md`.
+  "title / n/N artist". The screen names what is missing: "no track, updates: N" (the phone sends no title) or
+  "not sent (code)" (`hudsend` failed); `playnav.log` has the same. Details and open questions — `docs/media-list-carplay-cluster.md`.
 - A hint is never guessed: without a maneuver type or distance text from the phone, nothing is shown.
 - Nothing is written to the car except the HUDTerminal messages to the cluster/HUD (the same ones the stock
   navigation sends).
@@ -168,7 +169,8 @@ ImageGetSize (0xC04, read only) on the nav plane 0x1F:
 The result is `both`, `cluster`, `hud` or `6wa`; the screen shows it in place of the target (`6WB+HUD`, `6WB`,
 `HUD`, `6WA`, `searching`, `none`), `playnav.log` has every probe. It is kept in `displays` and used at the next
 start without asking; a send the displays do not take, or no display found, makes PlayNav ask again after
-`detect_s`. Delete `displays` and restart PlayNav to look afresh. A named target is never probed.
+`detect_s`. When only one of the two displays answered (the other may still be waking up) it asks twice more; a kept
+`hud` is checked again too. Delete `displays` and restart PlayNav to look afresh. A named target is never probed.
 In the emulator the 6WB answers 0x1F with 221 x 158 (as on a car, F10) and instance 2 with 120 x 72.
 On some cars instance 2 is hosted by the 6WB itself, so an answer there does not prove HUD hardware: hints to a
 missing HUD go nowhere and cost nothing.
@@ -193,6 +195,18 @@ This is not the CarPlay map itself (T55): that needs the phone's video surface p
 From 0.8.3 the same hint ("150 m  Main St", in UTF-8) is also the live line of PlayNav's row on App Installer's Home
 (`pn_tile_info`, SDK `nbte_tileinfo.h`: `/dev/shmem/nbte/tile/PlayNav`, gone a minute after the last hint and when
 the daemon stops).
+
+## Waze
+
+Waze on an iPhone tells CarPlay that it gives no route guidance, so its turns do not come over iAP2. While such an app
+is the source, `playnav-qnx` starts a child process that looks at the head unit's picture twice a second and reads the
+Waze banner: the arrow, the distance, the street, and the speed camera alert. Waze therefore has to be visible on the
+CarPlay screen, full screen or in the CarPlay dashboard. The reader was built on frames of the real app; hints from
+Waze on a car with a route are not verified yet.
+
+Keys in `playnav.conf`: `waze=on` (default), `off`, or `always` (read the picture whatever the phone says);
+`waze_poll_ms=500` (100 or more). For development: `waze_frame=FILE.ppm` reads a file instead of the screen,
+`waze_record=DIR` keeps up to 300 frames whose reading changed. They show the map, so delete them afterwards.
 
 ## Maneuvers without an arrow are recorded for the admin (0.8.0)
 

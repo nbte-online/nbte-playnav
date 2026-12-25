@@ -2,31 +2,49 @@
 
     python3 -m nbte.theme list REGISTRY.pbc
     python3 -m nbte.theme apply REGISTRY.pbc THEME.json --out PATCHED.pbc
+    python3 -m nbte.theme check THEME_FOLDER
+    python3 -m nbte.theme roles
+    python3 -m nbte.theme flat THEME_FOLDER --out DIR
 
 The HMI takes most text and accent colours from colorregistry.pbc files (protocol buffers):
 /opt/hmi/ID5/data/ro/common/widget/colorregistry.pbc for the whole interface and
 /opt/hmi/ID5/data/ro/bmw/<theme>/widget/colorregistry.pbc for the home tile colours. Each entry is a name and a
-colour (field 3, fixed32: the bytes are alpha, red, green, blue). A few entries hold a rule instead (field 4): colours
+colour (field 3, fixed32 0xRRGGBBAA: the bytes are alpha, blue, green, red). A few entries hold a
+rule instead (field 4): colours
 chosen by day or night and by touch or controller input; each colour constant of a rule is listed as Name/1, Name/2,
-... in file order. Some names are older than the colours they hold (COLOR_YELLOW_ENTERTAINMENT_TILE is blue): trust
-`list`, not the name.
+... in file order.
 
 A theme is a JSON object {"colours": {"Name": "#RRGGBB" or "#RRGGBBAA", ...}}. `apply` rewrites only the four colour
 bytes of the named entries, in place, so the file keeps its size and every other byte: the owner's own file is the
 input and no stock file is needed in the repository. Names a registry does not have are reported and skipped (one
 theme serves both files); a theme that matches nothing is an error.
 
+The focus marker, its arrows and glow, and the progress bars take their colour from scene.pbx files instead: named
+values CO_... of three floats. apply_marker() gives every yellow, orange or red one of them the marker colour of the
+theme and keeps its brightness; greys and whites stay. It is in place too, so the size does not change.
+
+A theme with pictures is a folder with theme.json: nbte/theme_package.py has the format, `check` validates one and
+`roles` lists the pictures a theme can replace; `flat` writes a theme in the form the Themes app on the head unit
+reads.
+
 Writing the result to a car is a separate step that follows backup, write, sha256 read-back, rollback.
 """
 import argparse
 import json
 import re
+import struct
 import sys
 
 WIRE_VARINT, WIRE_FIXED64, WIRE_BYTES, WIRE_FIXED32 = 0, 1, 2, 5
 FIELD_ENTRY, FIELD_KEY, FIELD_NAME, FIELD_COLOUR, FIELD_RULE = 1, 1, 2, 3, 4
 # A colour constant inside a rule: a 5-byte message holding field 4 as fixed32.
 RULE_CONSTANT = b"\x0a\x05\x25"
+# A named colour of a scene file: its name, then red, green and blue as floats (fields 1 to 3).
+SCENE_COLOUR = re.compile(rb"\x0a(.)(CO[0-9]?(?:_[A-Z0-9_]+)?)\x12\x11\x2a\x0f"
+                          rb"\x0d(....)\x15(....)\x1d(....)", re.DOTALL)
+# A warm colour has its smallest part below 7 tenths of red; above it the colour is a grey or nearly white.
+WARM_TENTHS = 7
+SCENE_ONE = 1 << 20                                 # the number 1.0 of a scene file as a whole number
 COLOUR_PATTERN = re.compile(r"^#?([0-9A-Fa-f]{6})([0-9A-Fa-f]{2})?$")
 
 
@@ -117,13 +135,13 @@ def entries(data):
 
 def colour_at(data, offset):
     """The colour stored at offset as #RRGGBBAA (the file holds alpha first)."""
-    alpha, red, green, blue = data[offset:offset + 4]
+    alpha, blue, green, red = data[offset:offset + 4]
     return "#%02X%02X%02X%02X" % (red, green, blue, alpha)
 
 
 def colour_bytes(value):
-    """The four file bytes (alpha, red, green, blue) of an RRGGBBAA value."""
-    return bytes([value & 0xFF, value >> 24, (value >> 16) & 0xFF, (value >> 8) & 0xFF])
+    """The four file bytes (alpha, blue, green, red) of an RRGGBBAA value."""
+    return value.to_bytes(4, "little")
 
 
 def parse_colour(text):
@@ -149,6 +167,24 @@ def apply_theme(data, colours):
     return bytes(patched), applied, missing
 
 
+def apply_marker(data, colour):
+    """Returns (patched bytes, colours changed) of a scene file: its warm colours in the hue of '#RRGGBB'."""
+    patched, changed = bytearray(data), 0
+    value = parse_colour(colour)
+    accent = [value >> shift & 0xFF for shift in (24, 16, 8)]
+    for match in SCENE_COLOUR.finditer(data):
+        # Whole numbers, because the program on the head unit (apps/themes/src/themes.c) has no floating point.
+        red, green, blue = (int(struct.unpack("<f", match[group])[0] * SCENE_ONE) for group in (3, 4, 5))
+        warm = red > 0 and red >= max(green, blue) and min(green, blue) * 10 < red * WARM_TENTHS
+        if match[1][0] != len(match[2]) or not warm:
+            continue
+        for group, part in zip((3, 4, 5), accent):
+            patched[match.start(group):match.end(group)] = struct.pack(
+                "<f", red * part // (max(accent) or 1) / SCENE_ONE)
+        changed += 1
+    return bytes(patched), changed
+
+
 def load_theme(path):
     """The name -> colour map of a theme file."""
     with open(path, encoding="utf-8") as handle:
@@ -159,8 +195,38 @@ def load_theme(path):
     return colours
 
 
+def check_command(path, flat_out=None):
+    """`check` and `flat`: prints every problem of a theme package; a good one is written to flat_out if given."""
+    from nbte import theme_package
+    try:
+        package, folder = theme_package.read(path)
+    except theme_package.ThemeError as error:
+        print(error, file=sys.stderr)
+        return 1
+    problems = theme_package.check(package, folder)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if problems:
+        return 1
+    if flat_out is not None:
+        print("\n".join(theme_package.write_flat(package, folder, flat_out)))
+        return 0
+    print("%s: ok, %d colours, %d pictures, %d variants" % (
+        package["name"], len(package.get("colours", {})), len(package.get("pictures", {})),
+        len(package.get("variants", {}))))
+    return 0
+
+
+def roles_command():
+    """`roles`: prints the role, the picture size and what it is on screen."""
+    from nbte import theme_package
+    for name, role in theme_package.ROLES.items():
+        print("%-24s %4dx%-4d %s" % (name, role.size[0], role.size[1], role.about))
+    return 0
+
+
 def main(argv=None):
-    """Command line: list a registry, or apply a theme to it."""
+    """Command line: list a registry, apply a theme to it, check a theme package, list the picture roles."""
     parser = argparse.ArgumentParser(prog="nbte theme", description="Read and patch the HMI colour registry.")
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="every entry with its colour")
@@ -169,7 +235,17 @@ def main(argv=None):
     applying.add_argument("registry")
     applying.add_argument("theme")
     applying.add_argument("--out", required=True)
+    checking = commands.add_parser("check", help="validate a theme folder (theme.json and its pictures)")
+    checking.add_argument("theme")
+    commands.add_parser("roles", help="the pictures a theme can replace")
+    flat = commands.add_parser("flat", help="write a theme for the Themes app of the head unit")
+    flat.add_argument("theme")
+    flat.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if args.command in ("check", "flat"):
+        return check_command(args.theme, args.out if args.command == "flat" else None)
+    if args.command == "roles":
+        return roles_command()
     with open(args.registry, "rb") as handle:
         data = handle.read()
     if args.command == "list":

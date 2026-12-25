@@ -86,7 +86,7 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.6"
+#define PN_VERSION "0.8.8"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
@@ -161,6 +161,7 @@ static int g_hook = 1;               /* hook=auto|on: follows the hints switch; 
 static char g_hook_binary[200] = "/opt/conn/bin/carplay/mm-ipod";
 static int g_track_shown;            /* the media list is on the cluster */
 static struct pn_track g_shown_track;
+static int g_media_error;            /* the last list was not sent: hudsend's exit code, -1 it did not run */
 static long g_media_retry_at;
 static char g_list_args[PN_LIST_ARGS][PN_LIST_ARG_BYTES];
 
@@ -483,9 +484,13 @@ static int run_hudsend(char **args, int count, const char *host)
  *   no answer (hudsend timed out)              no such display
  * The HUD is asked in the 6WB form only (a 6WA car is cluster-only here). 82.02 is hosted by the 6WB itself on
  * some cars, so an answer there does not prove HUD hardware: hints to a missing HUD go nowhere and cost nothing.
+ * One of the two silent is not final either: a display that is still waking up does not answer, and nothing would
+ * fail later to make us look again. Such a result is asked again PARTIAL_ASKS times, DETECT_AGAIN_S apart.
  * The result goes to <state>/displays (the target name) and is used from there at the next start; a send the
  * displays do not take makes PlayNav look again (at most every DETECT_AGAIN_S). */
 #define DETECT_AGAIN_S g_detect_again_s
+#define PARTIAL_ASKS 2
+static int g_partial_asks = PARTIAL_ASKS;   /* left: every ask of a missing display holds the loop for 6 s */
 
 /* 0 answered, 1 refused, 3 no answer, -1 hudsend did not work (2: no MOST server). */
 static void hud_claim(int on);
@@ -531,7 +536,7 @@ static void use_displays(const char *target)
 static void detect_displays(void)
 {
     char answer[256];
-    int cluster, hud, wide = 0, unsure = 0;
+    int cluster, hud, wide = 0, unsure = 0, partial;
     const char *target;
     cluster = probe("0:C04:6:001F01", answer, sizeof answer);
     if (cluster == 1) {
@@ -571,7 +576,10 @@ static void detect_displays(void)
         g_lanes_shown = 0;
     }
     use_displays(target);
-    g_detect_at = !target[0] || unsure ? (long)time(0) + DETECT_AGAIN_S : -1;
+    partial = (!strcmp(target, "cluster") || !strcmp(target, "hud")) && g_partial_asks > 0;
+    if (partial)
+        g_partial_asks--;
+    g_detect_at = !target[0] || unsure || partial ? (long)time(0) + DETECT_AGAIN_S : -1;
     snprintf(g_result, sizeof g_result, target[0] ? "Displays found: %s%s" : "Displays: none answered",
              g_displays, unsure ? "?" : "");
     log_line("%s", g_result);
@@ -588,7 +596,8 @@ static void start_displays(void)
         trim(text);
         if (pn_target_street(text) >= 0) {
             use_displays(text);
-            g_detect_at = -1;
+            /* "hud" alone may be left from a start when the cluster was still asleep: checked again */
+            g_detect_at = !strcmp(text, "hud") ? (long)time(0) + DETECT_AGAIN_S : -1;
             log_line("displays from the last run: %s", text);
             return;
         }
@@ -766,9 +775,14 @@ static void show_track(const struct pn_track *wanted)
     code = g_sink[0] ? send_to_sink(args, PN_LIST_ARGS, PN_LIST_HOST) : run_hudsend(args, PN_LIST_ARGS, PN_LIST_HOST);
     if (code != 0) {
         g_media_retry_at = (long)time(0) + RETRY_S;
-        log_line("media list: hudsend %s (%d)", code < 0 ? "did not run" : "failed", code);
+        if (code != g_media_error)       /* tried again every few seconds: one line for each kind of failure */
+            log_line("media list: hudsend %s (%d)", code < 0 ? "did not run" : "failed", code);
+        g_media_error = code;
         return;
     }
+    if (g_media_error || !wanted != !g_track_shown)
+        log_line("media list: %s", wanted ? "sent" : "cleared");
+    g_media_error = 0;
     g_track_shown = wanted != 0;
     if (wanted)
         g_shown_track = *wanted;
@@ -1026,6 +1040,8 @@ static void write_screen(const struct pn_hint *hint, const struct pn_track *trac
     view.last_result = g_result;
     view.media = media;
     view.track = track;
+    view.playing_messages = g_session.playing_messages;
+    view.media_error = g_media_error;
     view.lanes = lanes;
     view.note = note;
     view.hook = hook_is_on();

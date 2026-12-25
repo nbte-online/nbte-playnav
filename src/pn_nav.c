@@ -867,6 +867,10 @@ void pn_screen(const struct pn_view *view, char *out, size_t capacity)
         snprintf(road, sizeof road, " ");
     if (!view->media) {
         snprintf(media, sizeof media, "Media list: off");
+    } else if (view->media_error) {
+        snprintf(media, sizeof media, "Media list: not sent (%d)", view->media_error);
+    } else if (!view->track && view->playing_messages) {
+        snprintf(media, sizeof media, "Media list: no track, updates: %lu", view->playing_messages);
     } else if (!view->track) {
         snprintf(media, sizeof media, "Media list: on, no track");
     } else {
