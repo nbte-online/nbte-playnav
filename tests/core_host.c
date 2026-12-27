@@ -94,6 +94,23 @@ int main(int argc, char **argv)
         printf("%s %s %s\n", list[0], list[1], list[2]);
         return 0;
     }
+    if (argc == 5 && !strcmp(argv[1], "song")) {     /* song TARGET alone|hint TEXT, "" hides */
+        static char out[PN_MAX_ARGS][PN_ARG_BYTES];
+        int k, count = pn_song_args(argv[2], argv[4][0] ? argv[4] : 0, !strcmp(argv[3], "hint"), out);
+        for (k = 0; k < count; k++)
+            printf("%s%s", k ? " " : "", out[k]);
+        printf("\n");
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[1], "song-text")) { /* song-text TITLE ARTIST ELAPSED TOTAL */
+        static struct pn_track track;
+        char text[PN_SONG_BYTES];
+        snprintf(track.title, sizeof track.title, "%s", argv[2]);
+        snprintf(track.artist, sizeof track.artist, "%s", argv[3]);
+        pn_song_text(&track, strtol(argv[4], 0, 10), strtol(argv[5], 0, 10), text, sizeof text);
+        printf("%s\n", text);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "route")) {
         static struct pn_session session;
         static const char *const whys[] = { "hint", "nothing", "gap", "waiting", "arrived" };
@@ -143,7 +160,7 @@ int main(int argc, char **argv)
             } else if (*at == '/') {
                 at++;
             }
-            while (*at == '/' || *at == ',')
+            while ((*at == '/' || *at == ',') && at[1])
                 if (lane->angle_count < PN_LANE_ANGLES)
                     lane->angles[lane->angle_count++] = (int)strtol(at + 1, &at, 10);
                 else
@@ -185,6 +202,8 @@ int main(int argc, char **argv)
         view.hint = 0;
         view.shown = 0;
         view.lanes = 0;
+        view.lanes_on = 1;
+        view.song_on = 1;
         view.note = "";
         view.hook = -1;
         view.media = (int)strtol(argv[9], 0, 10);

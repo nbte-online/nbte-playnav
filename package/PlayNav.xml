@@ -10,6 +10,8 @@
       <raAction id="41" />
       <raAction id="42" />
       <raAction id="43" />
+      <raAction id="44" />
+      <raAction id="45" />
       <hmiAction id="13" target="310" />
       <hmiAction id="14" target="320" />
       <hmiAction id="15" target="330" />
@@ -40,6 +42,8 @@
       <raDataModel id="78" />
       <raDataModel id="79" />
       <raDataModel id="80" />
+      <raDataModel id="81" />
+      <raDataModel id="82" />
       <raGaugeModel id="121" increment="2" max="80" min="0" value="40" />
       <raGaugeModel id="122" increment="2" max="80" min="0" value="40" />
       <raGaugeModel id="123" increment="5" max="80" min="0" value="40" />
@@ -50,7 +54,8 @@
       <raDataModel id="128" />
       <!-- the "Route" main-menu tile (pad 350, PlayNav 0.7.0): LT_Table_ID6L_Not_Pad, the next maneuver as a large
            picture and "150 m  Main St" under it; a tap runs action 20 (this app's screen). Deck > Widget tile can
-           put it in the Navigation tile (docs/connecteddrive-weather.md 18.13) -->
+           put it in the Navigation tile (docs/connecteddrive-weather.md 18.13). Its applicationType has no rule in
+           the HMI's pad menus, so the pad is not offered as a type of the ConnectedDrive tile -->
       <raListModel id="344" modelType="CustomMapping">
         <columns>
           <column key="Notification_Icon" targetType="Asset" />
@@ -72,6 +77,8 @@
           <label id="371" model="71" text="Hints on cluster"><properties><property id="2" value="false"/></properties></label>
           <button id="301" action="41" model="79" text="Hints on / off" />
           <button id="303" action="42" model="80" text="Track on cluster on / off" />
+          <button id="308" action="45" model="82" text="Track on HUD on / off" />
+          <button id="307" action="44" model="81" text="Lanes on / off" />
           <button id="305" action="15" text="Position on the HUD" />
           <button id="304" action="14" text="Status" />
           <button id="306" action="43" text="Restart CarPlay" />
@@ -107,14 +114,14 @@
           <label id="381" text="CarPlay maps send the next turn;" />
           <label id="382" text="PlayNav shows it as an arrow and" />
           <label id="383" text="a distance on the cluster and HUD." />
-          <label id="384" text="Track on cluster: the playing" />
-          <label id="385" text="track in the cluster media list." />
+          <label id="384" text="Track on cluster: in its media list." />
+          <label id="385" text="Track on HUD: a new song for 8 s." />
           <label id="387" text="Hints on also ask the iPhone for it." />
         </components>
       </hmiState>
     </hmiStates>
     <hmiViews>
-      <pad id="350" applicationType="OnlineServices" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" action="20" model="344" textModel="345" iconModel="346" weight="15"><properties><property id="55" value="189bc703-9680-40cb-86a2-a82a0734b9e0"/></properties></pad>
+      <pad id="350" applicationType="NavigationCard" layoutType="LT_Table_ID6L_Pad_RHMI" widgetName="LT_Table_ID6L_Not_Pad" action="20" model="344" textModel="345" iconModel="346" weight="15"><properties><property id="55" value="189bc703-9680-40cb-86a2-a82a0734b9e0"/></properties></pad>
     </hmiViews>
   </pluginApp>
 </pluginApps>

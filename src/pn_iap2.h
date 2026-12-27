@@ -37,13 +37,14 @@ enum pn_lane_status { PN_LANE_NOT_GOOD, PN_LANE_GOOD, PN_LANE_PREFERRED };
 /* Why pn_hint has nothing, or PN_WHY_HINT when it has one */
 enum pn_why { PN_WHY_HINT, PN_WHY_NOTHING, PN_WHY_GAP, PN_WHY_WAITING, PN_WHY_ARRIVED };
 
-enum pn_arrow_id { PN_STRAIGHT, PN_SLIGHT_RIGHT, PN_RIGHT, PN_SLIGHT_LEFT, PN_LEFT, PN_UTURN };   /* pn_arrows.h order */
+#include "pn_arrow_ids.h"
 
 struct pn_maneuver {
     int used;
     unsigned index;
     int has_type, type;
     int has_angle, exit_angle;     /* degrees clockwise from straight ahead */
+    int left_traffic;              /* the phone says cars drive on the left here: a U-turn goes right */
     char road[PN_TEXT_BYTES];      /* road after the maneuver */
     char description[PN_TEXT_BYTES];   /* the phone's sentence for it ("Turn right onto ..."), "" not sent */
     char between[PN_DISTANCE_BYTES];   /* distance from the maneuver before it: the phone's text, "" not sent */
@@ -153,10 +154,10 @@ int pn_track(const struct pn_session *session, struct pn_track *track);
  * Waze does): the hint then has to come from the CarPlay picture (pn_screen.h). */
 int pn_source_without_guidance(const struct pn_session *session);
 
-int pn_arrow_of(int type, int has_angle, int exit_angle);
+int pn_arrow_of(int type, int has_angle, int exit_angle, int left_traffic);
 
-/* 1 when the arrow of an iAP2 maneuver type is the maneuver's own (a turn, a U-turn, a roundabout exit), 0 when
- * pn_arrow_of only stands in for it (an off-ramp, keep left, arrival...): those are worth recording. */
+/* 1 when the arrow of an iAP2 maneuver type is the maneuver's own (a turn, a fork, an arrival...), 0 when
+ * pn_arrow_of goes by the angle or a guess (a ramp, a ferry, a type not seen yet): those are worth recording. */
 int pn_arrow_known(int type);
 
 /* A short English name of an iAP2 maneuver type ("off ramp"), "?" beyond the list. */
@@ -173,7 +174,7 @@ int pn_exit_of(int type);
  * picture's exit when the phone gives no angle. In enum pn_arrow_id order. */
 static inline int pn_arrow_angle(int arrow)
 {
-    static const int angles[] = { 0, 45, 90, -45, -90, 180 };
+    static const int angles[] = { 0, 45, 90, -45, -90, 180, 135, -135, 45, -45, 45, -45, 90, -90, 0, 180, 0, 0, 0 };
     return arrow >= 0 && arrow < (int)(sizeof angles / sizeof angles[0]) ? angles[arrow] : 0;
 }
 

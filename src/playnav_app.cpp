@@ -7,10 +7,10 @@
 // screen is in use, and otherwise only looks for a review request every 2 s (nbte_dev.hpp).
 //
 // ids shared with PlayNav.xml:
-//   hmiState 300  main: summary line (raDataModel 71), buttons Hints (raAction 41) and Track on cluster (raAction 42)
-//                 labelled with their state from screen.txt (raDataModel 79, 80: "Hints: on"; the iAP2 hook
-//                 follows Hints), Status (hmiAction 14 -> 320), How it works (hmiAction 13 -> 310), version
-//                 label (raDataModel 78)
+//   hmiState 300  main: summary line (raDataModel 71), buttons Hints (raAction 41), Track on cluster (raAction 42) and
+//                 Lanes (raAction 44) labelled with their state from screen.txt (raDataModel 79..81: "Hints: on";
+//                 the iAP2 hook follows Hints), Status (hmiAction 14 -> 320), How it works (hmiAction 13 -> 310),
+//                 version label (raDataModel 78)
 //   hmiState 320  status: the other lines (raDataModel 72..77)
 //   hmiState 330  Position on the HUD (hmiAction 15 from the main screen): note (raDataModel 127), sliders 331..336
 //                 (gauge press 101+2i, turn 102+2i, raGaugeModel 121+i): arrow x, y, size, digits x, y, size; own
@@ -27,9 +27,10 @@
 #include "nbte_firmware.hpp"
 #include "nbte_hmiscan.hpp"
 #include "nbte_pad.hpp"
+#include "pn_arrow_ids.h"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.8.8"
+#define PN_APP_VERSION "0.9.0"
 
 namespace {
 
@@ -39,9 +40,9 @@ const unsigned kActDigits = 113, kActReset = 114, kNoteModel = 127, kDigitsModel
 const char* const kLayoutDir = "/var/opt/playnav";
 const char* const kLayoutPath = "/var/opt/playnav/layout.conf";
 const long kPreviewS = 60;                       // the sample hint stays this long after the last touch
-const unsigned kActToggle = 41, kActMedia = 42, kActRestart = 43;
+const unsigned kActToggle = 41, kActMedia = 42, kActRestart = 43, kActLanes = 44, kActSong = 45;
 const unsigned kLineModel0 = 71, kLineCount = 7, kVersionModel = 78;
-const unsigned kButtonModel0 = 79, kButtonCount = 2;   // screen.txt lines 8..9: "Hints: on" etc. on the buttons (T41)
+const unsigned kButtonModel0 = 79, kButtonCount = 4;   // screen.txt lines 8..11: "Hints: on" etc. on the buttons (T41)
 const char* const kStateDir = "/dev/shmem/playnav";
 const char* const kLogPath = "/dev/shmem/playnav-app.log";
 const unsigned kOpenScreenEvent = 60;            // <focusEvent> whose target is kMainState
@@ -49,8 +50,7 @@ const unsigned kPollMs = 250;
 const unsigned kIdlePollMs = 2000;               // screen not in use: only the review request is looked at
 // The "Route" main-menu tile (pad 350): ids shared with PlayNav.xml and res/make_db.py (PICTURES, same order)
 const unsigned kPadModel = 344, kTileImage0 = 58010;
-const char* const kTilePictures[] = {"straight", "slight_right", "right", "slight_left", "left", "uturn",
-                                     "roundabout", "camera", "none"};
+const char* const kTilePictures[] = {PN_ARROW_NAMES, "roundabout", "camera", "none"};
 const unsigned kMaxPolls = 4 * 3600 * 4;         // keep refreshing for 4 hours after the screen was last focused
 
 bmw::PluginApp* g_app;
@@ -489,6 +489,22 @@ bool onMedia(void*, const bmw::Parcel&) {
     startPolling(g_live);
     return true;
 }
+// Lane row on / off: the file "lanes".
+bool onLanes(void*, const bmw::Parcel&) {
+    if (!g_live) return true;
+    alog(flipSwitch("lanes") ? "lanes on" : "lanes off");
+    ensureServer();
+    startPolling(g_live);
+    return true;
+}
+// The track on the HUD on / off: the file "song".
+bool onSong(void*, const bmw::Parcel&) {
+    if (!g_live) return true;
+    alog(flipSwitch("song") ? "track on the HUD on" : "track on the HUD off");
+    ensureServer();
+    startPolling(g_live);
+    return true;
+}
 // "Restart CarPlay" (NBT-211): the HMI may not signal mm-ipod, so the time of the press goes to a request file that
 // the iAP2 hook inside mm-ipod reads (pn_hook.c): it ends mm-ipod and the head unit starts a new CarPlay session.
 // Without the hook in mm-ipod (hints off, or the hook went in after CarPlay started) nothing reads it; the hook drops
@@ -522,6 +538,8 @@ bool appOnInit(bmw::PluginApp* self) {
     g_polling = false;                           // a hot reload keeps the statics, not the posted poll
     addAction(self, kActToggle, &onToggle);
     addAction(self, kActMedia, &onMedia);
+    addAction(self, kActLanes, &onLanes);
+    addAction(self, kActSong, &onSong);
     addAction(self, kActRestart, &onRestart);
     bmw::ActionDelegate f;
     f.object = self;

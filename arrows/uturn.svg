@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 158">
+  <marker id="head" orient="auto" markerUnits="userSpaceOnUse" overflow="visible"><path d="M0 -25 L42 0 L0 25 Z" fill="#fff"/></marker>
+  <g fill="none">
+    <path d="M146 144 V58 C146 15 82 15 82 58 V84" stroke="#fff" stroke-width="20" marker-end="url(#head)"/>
+  </g>
+</svg>

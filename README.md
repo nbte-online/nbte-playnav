@@ -91,24 +91,35 @@ iPhone --iAP2 route guidance--> head unit's iAP2 process + libpnhook.so (hook) -
   it to the end once more under a file lock, so a packet appended meanwhile is not lost; on the head unit
   (`/dev/shmem` has no file locks) it never empties the file, the hook starts it over past 1 MB.
 - Lanes: LaneGuidanceInformation (0x5204) sets are kept by index and the row the phone shows now is on the
-  screen; a row the phone hides again before the turn stays until the current maneuver changes (0.8.5) (`.` not good, `o` good, `*` preferred). With `lanes=on` it also goes to the 6WB lane cells (handles
-  0x23/0x24) under the arrow, on the cluster and (target `both`/`hud`) on the HUD; off by default, because the
-  cells' sizes come from another car's measurements, not from ours (0.5.0):
-  - filled arrows only, since the 6WB draws no outlines: lanes to take white, the others grey (at night the
-    cluster makes them orange and dark red itself); up to 8 lanes, centred;
-  - cluster: 283 x 40 cell, arrows 20 x 32 from y 4 (a slanted edge at y 0 loses its top rows). The new row goes
+  screen; a row the phone hides again before the turn stays until the current maneuver changes (0.8.5) (`.` not good,
+  `o` good, `*` preferred). It also goes to the 6WB lane cells (handles 0x23/0x24) under the arrow, on the cluster and
+  (target `both`/`hud`) on the HUD. Since 0.9.0 this is on by default, with the switch "Lanes" on the screen
+  (`lanes=off` in the conf sets the first state):
+  - the row is a road seen from the driver's seat: up to 8 lanes, solid edges, dashed lines between them. The lanes to
+    take are filled orange with a white arrow; a good but not preferred lane has a white arrow on the road colour, the
+    others a dim one. In a lane with several directions only the one to follow is white. The phone tells which lanes
+    to take, not in which lane the car is now;
+  - the arrows are drawings too (`arrows/lane_*.svg`), see "Build and check";
+  - cluster: 283 x 40 cell, the road from y 4 (a slanted edge at y 0 loses its top rows). The new row goes
     into the hidden cell, that cell is shown, and only then the old one is hidden: no blink, no dimming;
   - HUD: one 184 x 17 cell drawn at y 74-88 (its coordinates go on below the picture). It is shown once and then
     only emptied and redrawn: switching a HUD lane cell on or off during the BMW navigation's speed-camera warning
     takes the warning away;
   - the turn picture's neighbours 0x21/0x22 (side masks) are never shown.
 - `libPlayNav.so` (file `PlayNav`) — the screen in the Media/Radio menu: status, the current hint, the track,
-  counters, and two buttons that carry their state: "Hints: on" and "Track on cluster: off" (0.5.3). Before the first bytes from the phone it
+  counters, and four buttons that carry their state: "Hints: on", "Track on cluster: off" (0.5.3),
+  "Track on HUD: on" and "Lanes: on" (0.9.0). Before the first bytes from the phone it
   says "Phone: no data, hook off" when the hook is not on.
 - Media list (0.2.0, off by default): the daemon reads NowPlayingUpdate from the same stream and keeps the cluster
   list (KIList, FBlock 0xCA) in step with the track: it shows neighbouring tracks once they have played, otherwise
   "title / n/N artist". The screen names what is missing: "no track, updates: N" (the phone sends no title) or
   "not sent (code)" (`hudsend` failed); `playnav.log` has the same. Details and open questions — `docs/media-list-carplay-cluster.md`.
+- Track on the HUD (0.9.0, on by default, switch "Track on HUD"): when the song changes, its name stands on the 6WB
+  HUD for 8 seconds, in the street line of the navigation area (handle 0x1A, about 24 characters): "title - artist",
+  or, when both do not fit, the title for the first half and the artist for the second. Next to an arrow only that line
+  changes; the BMW navigation always wins; the tachometer (HudTach) gives way for those seconds. Hints off hides it
+  too. Seen in the emulator, not yet on a car.
+  ![The track on the HUD, alone and next to an arrow (emulator)](hud-track.png)
 - A hint is never guessed: without a maneuver type or distance text from the phone, nothing is shown.
 - Nothing is written to the car except the HUDTerminal messages to the cluster/HUD (the same ones the stock
   navigation sends).
@@ -136,7 +147,7 @@ check` checks it again there. The 6WA has always got UTF-16. The main-menu tile 
 
 `/var/opt/playnav/playnav.conf` (optional): `target=auto|both|cluster|hud|6wa` (default `auto`, see below),
 `detect_s=30`, `stale_s=60` (0 = never),
-`grace_s=8`, `wait_s=3`, `lanes=off|on`, `street=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
+`grace_s=8`, `wait_s=3`, `lanes=off|on`, `song=on|off`, `song_s=8` (how long a new track stays on the HUD), `street=off|on`, `session_process=mm-ipod` (empty = do not watch; read from
 `/proc/<pid>/exefile`), `media=on|off` (initial choice until changed on screen, default off), `hook=auto|off` (the
 iAP2 hook;
 auto = follows the Hints switch, the default; `on` is read as auto), `sink=FILE` (tests: append the hudsend arguments to a
@@ -175,13 +186,14 @@ In the emulator the 6WB answers 0x1F with 221 x 158 (as on a car, F10) and insta
 On some cars instance 2 is hosted by the 6WB itself, so an answer there does not prove HUD hardware: hints to a
 missing HUD go nowhere and cost nothing.
 
-## The main-menu tile "CarPlay route" (0.7.0)
+## The route on the Navigation card (0.7.0, changed in 0.9.0)
 
-A pad of the main menu (Options > Contents of main menu > "CarPlay route", `LT_Table_ID6L_Not_Pad`): the next
+A pad for the Navigation card of the main menu (`LT_Table_ID6L_Not_Pad`), used by Deck's card variant "CarPlay",
+which is a lab switch for now. It is not a choice of the ConnectedDrive card any more: `applicationType` in
+`res/PlayNav.xml` is a category the HMI has no menu rule for, so no row is created. The pad shows the next
 maneuver as a large white arrow (roundabout, speed camera, or a grey arrow with "No route") and one line
 "150 m  Main St" under it, at most 20 characters, in Latin-1 (a letter the HMI font lacks becomes `?`). A touch
-opens the PlayNav screen. Deck > Widget tile = Navigation puts it in the Navigation tile instead of ConnectedDrive
-(`docs/connecteddrive-weather.md` 18.13).
+opens the PlayNav screen.
 
 How: `playnav-qnx` writes `/dev/shmem/playnav/tile.txt` ("<picture>\n<text>\n", `pn_tile` in `src/pn_nav.c`)
 whenever the hint changes; the plugin reads it every 2 s, also with its screen closed, and fills the pad. Pictures
@@ -231,8 +243,11 @@ python3 tools/dev.py PlayNav           # build + hot-deploy into the emulator + 
 python3 tools/carplay_drive.py --app   # a phone-less drive: stream -> check on the cluster side (kombi-sim)
 ```
 
-The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk/nbte/nav.py`:
-`cd framework && python3 -m nbte.nav c-header > ../apps/playnav/src/pn_arrows.h` (a test verifies this).
+The arrows are drawings: `arrows/*.svg` (white is the way to go, grey the road not taken; a left arrow is the mirrored
+right one) and `arrows/digit_*.svg` for the exit number. After a change run `python3 tools/make_arrows.py`: it writes the
+dictionary `sdk/nbte/nav_arrows.py` and the C tables `src/pn_arrows.h` and `src/pn_arrow_ids.h`; the code only names an
+arrow. A test checks that all of them match the drawings. `/usr/bin/python3 tools/make_arrows.py --sheet out.png` draws
+every arrow on one picture (needs Pillow).
 
 ## Open questions
 
@@ -245,7 +260,8 @@ The arrow and display-profile tables (`src/pn_arrows.h`) are generated from `sdk
 - The route state and lane parameter numbers (route state 1, lane index 16, lanes showing 18; 0x5204: index 1,
   LaneInformation 2 with position 0, status 1, angles 2, highlight 3) are second-hand, like the rest.
 - The lane cells on our car (size, HUD offset, no dimming with the new order) and whether `/proc/<pid>/exefile`
-  names mm-ipod on the head unit: to check on a car. Then `lanes=on` can become the default.
+  names mm-ipod on the head unit: to check on a car. `lanes=on` is the default since 0.9.0; the row was
+  seen on the HUD of the emulator only, whose cluster does not draw the lane cells.
 - `target=auto` on a car: whether a car without a HUD answers on instance 2, and whether the cluster refuses
   ImageGetSize before the BMW navigation has set up its handles (then it is asked again every `detect_s`).
 

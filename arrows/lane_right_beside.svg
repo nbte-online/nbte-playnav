@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 36">
+  <marker id="head" orient="auto" markerUnits="userSpaceOnUse" overflow="visible"><path d="M0 -7 L11 0 L0 7 Z" fill="#fff"/></marker>
+  <path d="M32 35 V32 C32 27 34 25 39 25 H44" fill="none" stroke="#fff" stroke-width="6" marker-end="url(#head)"/>
+</svg>

@@ -13,7 +13,7 @@
  */
 #include "pn_waze.h"
 
-static const char *const arrows[] = { "straight", "slight_right", "right", "slight_left", "left", "uturn" };
+static const char *const arrows[] = { PN_ARROW_NAMES };
 
 static int read_ppm(struct pn_frame *frame)
 {

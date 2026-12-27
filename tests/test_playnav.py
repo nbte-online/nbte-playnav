@@ -16,6 +16,7 @@ Run: python3 tools/test.py PlayNav
 import base64
 import gzip
 import json
+import math
 import os
 import shutil
 import signal
@@ -27,22 +28,30 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(APP))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendor"))
 
-from nbte import hudterm, iap2, kilist, nav                                         # noqa: E402
+from nbte import hudterm, iap2, kilist, nav, nav_arrows                                         # noqa: E402
 
 CFLAGS = ["-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror",
           "-I", os.path.join(APP, "vendor", "nbte", "c"), "-I", os.path.join(APP, "src")]
 CORE = ["src/pn_iap2.c", "src/pn_nav.c", "src/pn_layout.c", "src/pn_list.c"]
-ARROW_TEXT = {"straight": "straight", "slight_right": "slight right", "right": "right", "slight_left": "slight left",
-              "left": "left", "uturn": "U-turn"}
+ARROW_TEXT = {"uturn": "U-turn", "uturn_right": "U-turn right", "end_right": "right at the end",
+              "end_left": "left at the end", "arrive": "arrival", "arrive_right": "arrival, right",
+              "arrive_left": "arrival, left"}                     # the others: the name with spaces
 ARROW_INDEX = {name: index for index, name in enumerate(nav.ARROWS)}
 SCREEN_COLUMNS = 33
 BIN = {}
+
+
+def arrow_text(name):
+    """What the daemon calls an arrow of nbte.nav."""
+    return ARROW_TEXT.get(name, name.replace("_", " "))
+
 
 
 def setUpModule():
@@ -76,7 +85,7 @@ def arguments_of(messages):
 def hint_line(hint):
     if hint is None:
         return "-"
-    return "%s %s %s|" % (ARROW_TEXT[hint[0]], hint[1], hint[2])
+    return "%s %s %s|" % (arrow_text(hint[0]), hint[1], hint[2])
 
 
 def python_hints(stream, chunk):
@@ -136,17 +145,20 @@ class Decoder(unittest.TestCase):
         self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "-")
 
     def test_arrows_by_type_and_exit_angle(self):
-        cases = [(type_, None) for type_ in (0, 1, 2, 4, 18, 20, 21, 26, 47, 48, 49, 50, 51, 99)]
-        cases += [(0, angle) for angle in (-180, -165, -90, -65, -64, -20, -19, 0, 19, 20, 64, 65, 164, 165, 180)]
-        for sequence, (type_, angle) in enumerate(cases):
-            maneuver = [(1, bytes([0, 5])), (3, bytes([type_]))]
+        angles = (-180, -165, -164, -115, -114, -65, -64, -20, -19, 0, 19, 20, 64, 65, 114, 115, 164, 165, 180)
+        cases = [(type_, None, left) for type_ in range(100) if not 28 <= type_ <= 46 for left in (False, True)]
+        cases += [(type_, angle, False) for type_ in (0, 8, 9) for angle in angles]
+        for sequence, (type_, angle, left) in enumerate(cases):
+            sequence %= 200
+            maneuver = [(1, bytes([0, 5])), (3, bytes([type_])), (8, bytes([left]))]
             if angle is not None:
                 maneuver.append((11, (angle & 0xFFFF).to_bytes(2, "big")))
             route = [(11, b"90\0"), (12, bytes([2])), (13, bytes([0, 5]))]
             stream = (iap2.link_packet(iap2.control_message(0x5202, maneuver), sequence)
                       + iap2.link_packet(iap2.control_message(0x5201, route), sequence + 1))
-            expected = ARROW_TEXT[iap2.arrow_of(type_, angle)]
-            self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected, (type_, angle))
+            expected = arrow_text(iap2.arrow_of(type_, angle, left))
+            self.assertEqual(core("decode", len(stream), stdin=stream).strip(), "%s 90 m|" % expected,
+                             (type_, angle, left))
 
     def test_start_marker_close_by_gives_way_to_the_next_maneuver(self):
         # after a reroute the list starts with "start route" (type 11) a few metres ahead: within 30 m the next
@@ -192,7 +204,7 @@ class Decoder(unittest.TestCase):
         # (type, angle) -> what decode prints: RoundaboutExit1..19 are types 28..46; without an angle the arrow's
         cases = [((28, 90), "right@1:90"), ((29, 0), "straight@2:0"), ((30, -90), "left@3:-90"),
                  ((31, None), "straight@4:0"), ((46, -170), "U-turn@19:-170"), ((6, 45), "slight right"),
-                 ((27, 0), "straight")]
+                 ((27, 0), "arrival")]
         for sequence, ((type_, angle), expected) in enumerate(cases):
             maneuver = [(1, bytes([0, 5])), (3, bytes([type_]))]
             if angle is not None:
@@ -290,19 +302,102 @@ class Route(unittest.TestCase):
         self.assertEqual(self.route(sets[0], route_update(None, lane_index=0), *sets[1:]), "gap 1 1/x/")
 
 
-def lane_row(inst, cell, lanes, width, top, w, h, pitch):
-    """One lane row as pn_nav.h describes it: the cell emptied, then a filled up arrow per lane, centred."""
-    words = ["%d:220:%04x" % (inst, cell)]
-    x0 = (width - (len(lanes) * pitch - (pitch - w))) // 2
-    head, half = h * 2 // 5, w // 5
-    shape = ((w // 2, 0), (w, head), (w // 2 + half, head), (w // 2 + half, h), (w // 2 - half, h),
-             (w // 2 - half, head), (0, head))
-    for k, (status, direction) in enumerate(lanes):
-        tilt = 1 if direction >= 20 else -1 if direction <= -20 else 0
-        points = b"".join(s16(x0 + k * pitch + x + int(tilt * (h - y) * w / (2 * h))) + s16(top + y)
-                          for x, y in shape)
-        words.append("%d:21b:%04x%02x" % (inst, cell, 3 if status == 0 else 4))
-        words.append("%d:21d:%04x%04x0307%s" % (inst, cell, k, points.hex()))
+def lane_direction(angle):
+    """Quarter turns of a lane angle: 0 straight, 1 slight, 2 turn, 3 sharp, 4 U-turn, minus to the left."""
+    kind = sum(abs(angle) >= limit for limit in (20, 65, 115, 165))
+    return -kind if angle < 0 or angle == 180 else kind
+
+
+def lane_drawing(direction, directions):
+    """Points of one direction from the foot of the stem, chosen by what else the lane allows."""
+    name = ("straight", "slight_right", "right", "sharp_right", "uturn_right")[abs(direction)]
+    upward = bool({-1, 0, 1} & directions)
+    if direction and (upward if abs(direction) == 2 else len(directions) > 1):
+        name += "_beside"
+    return [((x - 32) * (-1 if direction < 0 else 1), y - 35) for x, y in nav_arrows.LANES[name][0][1]]
+
+
+LANE_CELLS = {0: (283, 3, 39, 1000, 830, 50, 10, 2), 2: (184, 73, 89, 480, 380, 26, 5, 1)}
+
+
+def cut(value, by):
+    """C's division: towards zero."""
+    return int(math.copysign(abs(value) // by, value))
+
+
+def pixels(thousandths):
+    return cut(thousandths + math.copysign(500, thousandths), 1000)
+
+
+def road_point(cell, lateral, y):
+    """A point of the road: thousandths of a pixel from its middle at the near end; the far end is 0.8 as wide."""
+    width, top, bottom = cell[:3]
+    scale = 1000 - 200 * (bottom - y) // (bottom - top)
+    whole = cut(lateral, 1000)
+    return width // 2 + pixels(whole * scale + cut((lateral - whole * 1000) * scale, 1000)), y
+
+
+def lane_pieces(cell, count, pitch, take):
+    """(colour, outline) of the road under the arrows: surface, lanes to take, edges and dashes."""
+    top, bottom, line = cell[1], cell[2], cell[7]
+    border = [(2 * k - count) * pitch * 500 for k in range(count + 1)]
+
+    def piece(left, right, far, near):
+        return [road_point(cell, left, near), road_point(cell, left, far),
+                road_point(cell, right, far), road_point(cell, right, near)]
+    pieces = [(3, piece(border[0], border[-1], top, bottom))]
+    pieces += [(5, piece(border[k], border[k + 1], top, bottom)) for k in range(count) if take[k]]
+    dash = (bottom - top) * 2 // 5
+    for k in range(count + 1):
+        at = border[k] - (line * 1000 if k == count else 0)
+        for far, near in [(top, bottom)] if k in (0, count) else [(top, top + dash), (bottom - dash, bottom)]:
+            left = piece(at, at, far, near)[:2]
+            pieces.append((4, left + [(left[1][0] + line, far), (left[0][0] + line, near)]))
+    return pieces
+
+
+def lane_arrows(cell, made, pitch, take):
+    """(colour, outline) of the arrows: other directions, those of the lanes to take, then the way to go."""
+    top, bottom, across, along, margin = cell[1], cell[2], cell[3], cell[4], cell[6]
+    widest = max(right - left for _, _, left, right in made)
+    if widest * across > (pitch - margin) * 1000:
+        across = (pitch - margin) * 1000 // widest
+        along = (along + along * across // cell[3]) // 2
+    foot = bottom - (bottom - top - pixels(35 * along)) // 2
+    arrows = {2: [], 3: [], 4: []}
+    for k, (shapes, wanted, left, right) in enumerate(made):
+        middle = (2 * k + 1 - len(made)) * pitch * 500
+        for direction, shape in shapes.items():
+            arrows[4 if direction in wanted else 3 if take[k] else 2].append(
+                [road_point(cell, middle + cut((2 * x - left - right) * across, 2), foot + pixels(y * along))
+                 for x, y in shape])
+    return [(color, arrows[color]) for color in (2, 3, 4)]
+
+
+def lane_row(inst, handle, lanes):
+    """One lane row as pn_nav.c describes it; lanes are (status, highlight or None, angles)."""
+    words, cell, made = ["%d:220:%04x" % (inst, handle)], LANE_CELLS[inst], []
+    if not lanes:
+        return words
+    for status, highlight, angles in lanes:
+        wanted = set() if highlight is None else {lane_direction(highlight)}
+        directions = {lane_direction(angle) for angle in angles} | wanted or {0}
+        shapes = {one: lane_drawing(one, directions) for one in sorted(directions)}
+        across = [x for shape in shapes.values() for x, _ in shape]
+        made.append((shapes, (wanted or directions) if status else set(), min(across), max(across)))
+    best = 2 if any(status == 2 for status, _, _ in lanes) else 1
+    take = [status == best for status, _, _ in lanes]
+    pitch = max(cell[5], pixels(max(right - left for _, _, left, right in made) * cell[3]) + cell[6])
+    pitch = min(pitch, (cell[0] - 3) // len(lanes))
+    pieces = lane_pieces(cell, len(lanes), pitch, take)
+    item = 0
+    for color, shapes in [(color, [shape for one, shape in pieces if one == color]) for color in (3, 5, 4)] \
+            + lane_arrows(cell, made, pitch, take):
+        words.append("%d:21b:%04x%02x" % (inst, handle, color))
+        for shape in shapes:
+            points = b"".join(s16(x) + s16(y) for x, y in shape)
+            words.append("%d:21d:%04x%04x03%02x%s" % (inst, handle, item, len(shape), points.hex()))
+            item += 1
     return words
 
 
@@ -315,25 +410,43 @@ def lane_words(target, lanes, shown=(0, 0)):
             words += ["0:204:002400", "0:204:002300"]
         else:
             draw = 0x23 if shown[0] == 0x24 else 0x24
-            words += lane_row(0, draw, lanes, 283, 4, 20, 32, 30)
+            words += lane_row(0, draw, lanes)
             words += ["0:204:%04x01" % draw, "0:204:%04x00" % (0x47 - draw)]
     if target in ("hud", "both"):
         if not lanes:
             words += ["2:204:002400"] if shown[1] else []
         else:
-            words += lane_row(2, 0x24, lanes, 184, 74, 10, 14, 16) + ([] if shown[1] else ["2:204:002401"])
+            words += lane_row(2, 0x24, lanes) + ([] if shown[1] else ["2:204:002401"])
     return " ".join(words)
 
 
 class Lanes(unittest.TestCase):
     def test_lane_cell_messages(self):
-        cases = [[(2, 30), (1, 0), (0, -45)], [(1, -19)], [(2, 165)] * 8, []]
+        cases = [[(2, 30, ()), (1, 0, ()), (0, -45, ())], [(1, None, (-19,))], [(1, None, ())], [],
+                 [(2, 0, (0, 90)), (1, 90, (90, 45)), (0, None, (-90, 0))],
+                 [(2, -90, (-90, 180)), (1, None, (-90, 90))],
+                 [(2, 165, (165,))] * 8, [(1, 0, (-90, 0, 90, 135))] * 8, [(2, 45, (-45, 45, 170))] * 5]
         for target in nav.TARGETS:
             for shown in ((0, 0), (0x24, 1), (0x23, 0)):
                 for lanes in cases:
-                    words = ["%d/%d" % lane for lane in lanes] or ["none"]
+                    words = ["%d/%s/%s" % (status, "" if best is None else best, ",".join(map(str, angles)))
+                             for status, best, angles in lanes] or ["none"]
                     self.assertEqual(core("lanes", target, "shown=%x/%d" % shown, *words).strip(),
                                      lane_words(target, lanes, shown), (target, shown, lanes))
+
+    def test_lane_row_stays_in_its_cell(self):
+        """Nothing shows outside a lane cell, and the cluster's loses what touches its first rows."""
+        for angles in ((0,), (-90, 0, 90), (-180, -90, 0), (45, 90), (135,), (-170, 170)):
+            for count in range(1, 9):
+                words = core("lanes", "both", *["2/%d/%s" % (angles[0], ",".join(map(str, angles)))] * count).split()
+                self.assertLess(max(map(len, words)), 300)
+                for inst, function, data in (word.split(":") for word in words):
+                    if function != "21d":
+                        continue
+                    numbers = [int(data[i:i + 4], 16) for i in range(12, len(data), 4)]
+                    width, top, bottom = (283, 3, 39) if inst == "0" else (184, 73, 89)
+                    self.assertLess(max(numbers[::2]), width, (angles, count))
+                    self.assertTrue(top <= min(numbers[1::2]) and max(numbers[1::2]) <= bottom, (angles, count))
 
     def test_no_outlines_and_never_the_side_masks(self):
         """The 6WB fills only (outline style 02 draws nothing there); cells 0x21/0x22 darken the picture's sides."""
@@ -418,22 +531,23 @@ class Messages(unittest.TestCase):
 
     def test_roundabout_ring_exit_arm_and_number(self):
         """A roundabout exit is our own picture (nbte.nav has none): grey ring, white way through, the exit number;
-        filled convex polygons only, inside each HUD picture, and the texts as for an arrow."""
+        filled polygons only, inside each HUD picture, and the texts as for an arrow."""
         bounds = {"0": (0, 0, 221, 158), "2": (0, 0, 120, 72)}
         for target in nav.TARGETS:
             for exit_ in ("2@1", "0@2", "4@3", "5@4", "1@2:40", "3@12:-60"):
                 words = core("show", target, exit_, "300", "m").split()
                 fills = [w.split(":")[2][4:6] for w in words if w.split(":")[1] == "21b"]
                 polygons = [w for w in words if w.split(":")[1] == "21d"]
-                self.assertIn("03", fills, (target, exit_))
+                rest = target != "6wa" and exit_ not in ("4@3", "5@4")      # those two go nearly all the way round
+                self.assertEqual("03" in fills, rest, (target, exit_))
                 self.assertIn("04", fills, (target, exit_))
-                self.assertGreaterEqual(len(polygons), 15 * len(nav.TARGETS[target]), (target, exit_))
+                self.assertGreaterEqual(len(polygons), 4 * len(nav.TARGETS[target]), (target, exit_))
                 self.assertLess(len(words), 160)
                 for word in polygons:
                     inst, _, data = word.split(":")
                     self.assertEqual(data[8:10], "03", word)
                     count = int(data[10:12], 16)
-                    self.assertLessEqual(count, 4, word)
+                    self.assertLessEqual(count, 34, word)
                     points = [(int(data[12 + 8 * k:16 + 8 * k], 16), int(data[16 + 8 * k:20 + 8 * k], 16))
                               for k in range(count)]
                     x0, y0, x1, y1 = (6, 0, 200, 120) if target == "6wa" else bounds[inst]
@@ -471,10 +585,16 @@ class Messages(unittest.TestCase):
     def test_unknown_target(self):
         self.assertEqual(subprocess.run([BIN["core"], "hide", "roof"], stdout=subprocess.PIPE).returncode, 1)
 
-    def test_tables_are_generated_from_nbte_nav(self):
-        with open(os.path.join(APP, "src", "pn_arrows.h")) as source:
-            self.assertEqual(source.read().strip(), nav.c_header().strip(),
-                             "regenerate: PYTHONPATH=vendor python3 -m nbte.nav c-header > src/pn_arrows.h")
+    def test_tables_are_generated_from_the_drawings(self):
+        """arrows/*.svg -> nbte/nav_arrows.py -> the C tables: none of them was left behind or edited by hand."""
+        with mock.patch.object(sys, "path", [os.path.join(APP, "tools"), *sys.path]):
+            import make_arrows
+        with open(nav_arrows.__file__) as source:
+            drawn = make_arrows.read_all(), make_arrows.read_digits(), make_arrows.read_lanes()
+            self.assertEqual(source.read(), make_arrows.python_table(*drawn))
+        for name, text in (("pn_arrows.h", nav.c_header()), ("pn_arrow_ids.h", nav.c_ids())):
+            with open(os.path.join(APP, "src", name)) as source:
+                self.assertEqual(source.read().strip(), text.strip(), name + ": run python3 tools/make_arrows.py")
 
 
 def list_line(track):
@@ -532,6 +652,39 @@ class MediaList(unittest.TestCase):
         self.assertEqual(core("media", len(stream), stdin=stream).splitlines()[0], "-")
 
 
+def song_words(text, with_hint=False):
+    """The hudsend arguments that put `text` into the HUD's street line ("" clears it), alone or next to an arrow."""
+    hud = nav.PROFILES["6wb-hud"]
+    line = [hud.text(hud.street, text), hud.visibility(hud.street, bool(text))]
+    if not with_hint and text:
+        empty = [(0x220, handle.to_bytes(2, "big")) for handle in (hud.plane, hud.twin)]
+        line = empty + [hud.text(hud.distance, ""), hud.text(hud.unit, ""), hud.visibility(hud.distance, False),
+                        hud.visibility(hud.unit, False)] + line + [hud.visibility(hud.area, True)]
+    elif not with_hint:
+        line = [hud.visibility(hud.area, False)] + line
+    return arguments_of([(hud.instance, function, data) for function, data in line])
+
+
+class Song(unittest.TestCase):
+    """The playing track in the HUD's street line."""
+
+    def test_messages(self):
+        for text in ("Autobahn", "\u041e\u0431\u0456\u0439\u043c\u0438", ""):
+            for place in ("alone", "hint"):
+                self.assertEqual(core("song", "both", place, text).strip(), song_words(text, place == "hint"))
+        self.assertEqual(core("song", "cluster", "alone", "Autobahn").strip(), "")
+        self.assertEqual(core("song", "6wa", "alone", "Autobahn").strip(), "")
+
+    def test_title_and_artist_together_or_in_turn(self):
+        def text(*arguments):
+            return core("song-text", *arguments).rstrip("\n")
+        self.assertEqual(text("Autobahn", "Kraftwerk", 0, 8), "Autobahn - Kraftwerk")
+        self.assertEqual(text("Autobahn", "", 5, 8), "Autobahn")
+        self.assertEqual(text("Enjoy the Silence", "Depeche Mode", 3, 8), "Enjoy the Silence")
+        self.assertEqual(text("Enjoy the Silence", "Depeche Mode", 4, 8), "Depeche Mode")
+        self.assertEqual(text("\u0429" * 30, "", 0, 8), "\u0429" * 24)
+
+
 class Screen(unittest.TestCase):
     def test_every_state_fits_the_screen(self):
         states = [(0, "both", -1, 0, 0, 0, "", 0, "", -1, 0),
@@ -545,7 +698,7 @@ class Screen(unittest.TestCase):
                    5, "1000", "yd", "", 0)]
         for state in states:
             lines = core("screen", *state).split("\n")
-            self.assertEqual(len(lines), 10, state)          # seven lines, two button labels, the final newline
+            self.assertEqual(len(lines), 12, state)          # seven lines, four button labels, the final newline
             self.assertTrue(lines[7].startswith("Hints: "), lines)
             self.assertTrue(lines[8].startswith("Track on cluster: "), lines)
             for line in lines:
@@ -667,6 +820,7 @@ class Daemon(unittest.TestCase):
 
     def start(self, **conf):
         conf.setdefault("sink", self.sink)
+        conf.setdefault("song", "off")
         with open(os.path.join(self.dir, "playnav.conf"), "w") as out:
             out.write("".join("%s=%s\n" % item for item in conf.items()))
         self.process = subprocess.Popen([BIN["daemon"], "serve", "--state", self.state, "--dir", self.dir])
@@ -705,7 +859,7 @@ class Daemon(unittest.TestCase):
         config = os.path.join(owner, "playnav.conf")
         with open(config) as source:
             original = source.read()
-        for name, value in (("off", "1"), ("media", "0")):
+        for name, value in (("off", "1"), ("media", "0"), ("lanes", "0"), ("song", "1")):
             with open(os.path.join(owner, name), "w") as out:
                 out.write(value)
         os.unlink(os.path.join(self.state, "screen.txt"))
@@ -714,6 +868,8 @@ class Daemon(unittest.TestCase):
         self.wait(self.screen, "restart")
         self.assertTrue(os.path.exists(os.path.join(self.state, "off")))
         self.assertFalse(os.path.exists(os.path.join(self.state, "media")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "lanes")))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "song")))
         with open(config) as source:
             self.assertEqual(source.read(), original)
 
@@ -735,7 +891,7 @@ class Daemon(unittest.TestCase):
             self.assertLessEqual(len(source.read().splitlines()[1]), 20)
         hud = os.path.join(self.state, "hud")
         self.assertTrue(os.path.exists(hud), "no HUD claim while the hint is shown")   # apps/hudtach gives way
-        self.wait(lambda: "Next: %s, %s %s" % (ARROW_TEXT[first[0]], first[1], first[2]) in self.screen()
+        self.wait(lambda: "Next: %s, %s %s" % (arrow_text(first[0]), first[1], first[2]) in self.screen()
                   and "Sent 1, failed 0, shown" in self.screen(), "screen without the hint")
         with open(os.path.join(self.state, "off"), "w"):
             pass
@@ -782,6 +938,60 @@ class Daemon(unittest.TestCase):
         with open(os.path.join(self.state, "waze")) as source:
             self.assertRegex(source.readline(), r"^\d+ camera 350 m$")
 
+    def start_waze_reader(self):
+        """The daemon with a Waze picture whose hint is on the display: the pid of its picture reader."""
+        frame = os.path.join(self.dir, "frame.ppm")
+        with gzip.open(os.path.join(APP, "tests", "waze", "l0_roundabout_exit2.ppm.gz"), "rb") as source, \
+                open(frame, "wb") as out:
+            out.write(source.read())
+        self.start(target="cluster", waze_frame=frame, waze_poll_ms=100)
+        self.feed(packets(route_update(None, 1, source=("Waze", 0))))
+        self.wait(lambda: len(self.sent()) == 1, "nothing sent for the Waze hint", timeout=8)
+        return self.readers()[0]
+
+    def readers(self):
+        out = subprocess.run(["pgrep", "-P", str(self.process.pid)], stdout=subprocess.PIPE).stdout
+        return [int(pid) for pid in out.split()]
+
+    def test_a_hung_waze_reader_does_not_keep_the_hint(self):
+        reader = self.start_waze_reader()
+        os.kill(reader, signal.SIGSTOP)                                    # as stuck in a screen call: no SIGTERM
+        with open(os.path.join(self.state, "off"), "w"):
+            pass
+        self.wait(lambda: len(self.sent()) == 2, "hints off did not hide the hint", timeout=1.5)
+        self.assertEqual(self.sent()[1], arguments_of(nav.hide_messages("cluster")))
+        self.wait(lambda: reader not in self.readers(), "the hung reader was not killed", timeout=6)
+
+    def test_a_hung_waze_reader_is_replaced(self):
+        reader = self.start_waze_reader()
+        os.kill(reader, signal.SIGSTOP)
+        self.wait(lambda: len(self.sent()) == 2, "an old reading stayed on the display", timeout=8)
+        self.assertEqual(self.sent()[1], arguments_of(nav.hide_messages("cluster")))
+        self.wait(lambda: len(self.sent()) == 3, "no hint from a new reader", timeout=25)
+        self.assertEqual(self.sent()[2], self.sent()[0])
+        self.assertNotIn(reader, self.readers())
+
+    def test_the_hint_of_a_killed_daemon_is_hidden_at_the_next_start(self):
+        self.start(target="cluster")
+        self.feed(packets(maneuver_update(3, 2), route_update(3, 1, source=("Maps", 1))))
+        self.wait(lambda: len(self.sent()) == 1, "no arrow")
+        self.process.kill()
+        self.process.wait()
+        os.unlink(os.path.join(self.state, "stream"))
+        self.start(target="cluster")
+        self.wait(lambda: len(self.sent()) == 2, "the old hint stayed on the display")
+        self.assertEqual(self.sent()[1], arguments_of(nav.hide_messages("cluster")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "shown")))
+
+    def test_a_hung_hudsend_does_not_stop_the_daemon(self):
+        fake = os.path.join(self.dir, "hudsend")
+        with open(fake, "w") as out:
+            out.write("#!/bin/sh\nexec sleep 100\n")
+        os.chmod(fake, 0o755)
+        self.start(target="auto")
+        self.wait(lambda: "hudsend did not run" in self.screen(), "the daemon waits for hudsend", timeout=25)
+        self.assertEqual(self.readers(), [])
+
     def test_maps_with_maneuvers_starts_no_picture_reader(self):
         self.start(target="cluster", waze_frame=os.path.join(self.dir, "none.ppm"), waze_poll_ms=100)
         self.feed(packets(maneuver_update(3, 2), route_update(3, 1, source=("Maps", 1))))
@@ -799,6 +1009,7 @@ class Daemon(unittest.TestCase):
             with open(os.path.join(plugins, "Diag", "nbtapp.ini"), "w") as out:
                 out.write("title=Diag\naudience=admin\n")
         conf.setdefault("sink", self.sink)
+        conf.setdefault("song", "off")
         conf.setdefault("record_dir", os.path.join(self.dir, "record"))
         with open(os.path.join(own, "playnav.conf"), "w") as out:
             out.write("".join("%s=%s\n" % item for item in conf.items()))
@@ -826,7 +1037,7 @@ class Daemon(unittest.TestCase):
         with open(record) as source:
             lines = source.read().splitlines()
         self.assertEqual(len(lines), 1, lines)                             # once per type; the right turn is known
-        self.assertRegex(lines[0], r"^\d+ type=8 \(off ramp\) angle=- params=3=8 4:14b drawn=straight "
+        self.assertRegex(lines[0], r"^\d+ type=8 \(off ramp\) angle=- params=3=8 4:14b drawn=exit right "
                                    r"distance=300m lanes=- source=Maps$")
         self.assertNotIn("Secret", lines[0])                              # road names say where the car is
         with open(picture) as source:
@@ -921,6 +1132,53 @@ class Daemon(unittest.TestCase):
         self.wait(lambda: "Track 1/4: Autobahn" in self.screen(), "no track line")
         os.unlink(os.path.join(self.state, "media"))
         self.wait(lambda: self.sent()[1:] == ["-H ca@102 " + list_line(None)], "the switch did not clear the list")
+
+    def playing(self, title, artist, sequence=0):
+        self.feed(iap2.link_packet(iap2.now_playing_message(title, artist, 0, 4, iap2.PLAYING), sequence))
+
+    def test_song_on_the_hud_for_song_s(self):
+        """A new title takes the empty HUD for song_s seconds, once; the tachometer is asked to give way meanwhile."""
+        self.start(song="on", song_s=2)
+        self.playing("Autobahn", "Kraftwerk")
+        self.wait(lambda: self.sent() == [song_words("Autobahn - Kraftwerk")], "no track on the HUD")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "hud")))
+        self.assertIn("Track on HUD: on", self.screen())
+        self.wait(lambda: self.sent()[1:] == [song_words("")], "the track did not go")
+        for name in ("hud", "shown"):
+            self.wait(lambda: not os.path.exists(os.path.join(self.state, name)), name + " left")
+        self.playing("Autobahn", "Kraftwerk", 1)
+        time.sleep(0.6)
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_song_next_to_the_arrow(self):
+        """The arrow stays and only the street line changes; without the arrow the line stays alone."""
+        self.start(song="on", song_s=3, target="hud")
+        self.link(maneuver_update(1, 2), route_update(1, distance="150"))
+        self.wait(lambda: self.sent() == [self.right_150("hud")], "no arrow")
+        self.playing("Autobahn", "Kraftwerk", 1)
+        self.wait(lambda: self.sent()[1:] == [song_words("Autobahn - Kraftwerk", True)], "no track")
+        self.wait(lambda: self.sent()[2:] == [song_words("", True)], "the track did not go")
+        self.assertTrue(os.path.exists(os.path.join(self.state, "hud")))
+
+    def test_song_leaves_the_hud_for_the_bmw_navigation_and_at_stop(self):
+        self.start(song="on", song_s=60)
+        self.playing("Autobahn", "")
+        self.wait(lambda: self.sent() == [song_words("Autobahn")], "no track")
+        open(os.path.join(self.state, "yield"), "w").close()
+        self.wait(lambda: self.sent()[1:] == [song_words("")], "the track stayed over the BMW navigation")
+        os.unlink(os.path.join(self.state, "yield"))
+        self.playing("Neon Lights", "", 1)
+        self.wait(lambda: self.sent()[-1] == song_words("Neon Lights"), "no second track")
+        subprocess.run([BIN["daemon"], "stop", "--state", self.state], check=True, stdout=subprocess.PIPE)
+        self.assertEqual(self.sent()[-1], song_words(""))
+
+    def test_no_song_without_a_6wb_hud(self):
+        self.start(song="on", target="cluster")
+        self.playing("Autobahn", "Kraftwerk")
+        self.wait(lambda: "Track on HUD: on" in self.screen(), "no screen")
+        time.sleep(0.6)
+        self.assertEqual(self.sent(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "hud")))
 
     def test_media_updates_without_a_title_are_counted_on_the_screen(self):
         self.start(media="on")
@@ -1179,16 +1437,16 @@ class Daemon(unittest.TestCase):
         os.unlink(os.path.join(self.state, "yield"))
         self.wait(lambda: self.sent()[2:] == [self.right_150()], "no arrow after BMW nav")
 
-    def test_lane_row_follows_the_arrow_when_switched_on(self):
-        self.start(target="both", lanes="on")
+    def test_lane_row_follows_the_arrow(self):
+        self.start(target="both")
         self.link(maneuver_update(1, 2), lane_guidance(1, lane_information(0, 0), lane_information(1, 2, (90,))),
                   route_update(1, distance="150", lane_index=1))
         self.wait(lambda: len(self.sent()) == 2, "no lane row")
-        self.assertEqual(self.sent(), [self.right_150("both"), lane_words("both", [(0, 0), (2, 90)])])
+        self.assertEqual(self.sent(), [self.right_150("both"), lane_words("both", [(0, None, ()), (2, None, (90,))])])
         self.wait(lambda: ".* Onto:" in self.screen() or "Lanes: .*" in self.screen(), "no lanes on the screen")
         self.link(lane_guidance(1, lane_information(0, 2), lane_information(1, 2, (90,))))     # the row changes
         self.wait(lambda: len(self.sent()) == 3, "no new lane row")
-        self.assertEqual(self.sent()[2], lane_words("both", [(2, 0), (2, 90)], shown=(0x24, 1)))
+        self.assertEqual(self.sent()[2], lane_words("both", [(2, None, ()), (2, None, (90,))], shown=(0x24, 1)))
         self.link(route_update(1, distance="150", lane_index=1, lanes_showing=0))   # hidden before the turn: kept
         time.sleep(1.0)
         self.assertEqual(len(self.sent()), 3, "the row went before the turn")
@@ -1198,13 +1456,20 @@ class Daemon(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(self.sent()[4:], [arguments_of(nav.hide_messages("both"))])
 
-    def test_lane_row_is_off_by_default(self):
-        self.start(target="cluster")
+    def test_lane_switch(self):
+        """The screen's button removes and creates the state file "lanes"; lanes=off only sets the first state."""
+        self.start(target="cluster", lanes="off")
         self.link(maneuver_update(1, 2), lane_guidance(1, lane_information(0, 1)),
                   route_update(1, distance="150", lane_index=1))
         self.wait(lambda: len(self.sent()) == 1, "no arrow")
         time.sleep(0.6)
         self.assertEqual(self.sent(), [self.right_150()])
+        self.assertIn("Lanes: off", self.screen())
+        open(os.path.join(self.state, "lanes"), "w").close()
+        self.wait(lambda: self.sent()[1:] == [lane_words("cluster", [(1, None, ())])], "no lane row")
+        self.wait(lambda: "Lanes: on" in self.screen(), "the label did not follow")
+        os.unlink(os.path.join(self.state, "lanes"))
+        self.wait(lambda: self.sent()[2:] == [lane_words("cluster", [])], "the row did not go")
 
     def test_status_and_stop(self):
         self.start()

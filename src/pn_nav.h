@@ -3,7 +3,8 @@
  * The C twin of sdk/nbte/nav.py show_messages / hide_messages; the tables come from it (pn_arrows.h) and a
  * host test compares the arguments byte for byte. Texts are the phone's UTF-8 as UTF-16BE (on the 6WB only what its
  * font draws, Cyrillic included; see font_text in nav.py), as nav.py sends them.
- * Also the lane row (PlayNav 0.3, not in nav.py): small arrows in the 6WB lane cells of cluster and HUD. Pure: no I/O.
+ * Also the lane row (PlayNav 0.3, not in nav.py): the lane arrows of nbte.nav_arrows LANES in the 6WB lane
+ * cells of cluster and HUD. Pure: no I/O.
  */
 #ifndef PN_NAV_H
 #define PN_NAV_H
@@ -28,6 +29,17 @@ extern int pn_street;
 int pn_target_street(const char *name);
 int pn_show_args(const char *target, const struct pn_hint *hint, int text_only, char out[][PN_ARG_BYTES]);
 int pn_hide_args(const char *target, char out[][PN_ARG_BYTES]);
+
+/* The playing track on the 6WB HUD, in the nav area's street line: its text, or its removal (text 0). with_hint: an
+ * arrow is on the displays, only the line changes; else the picture, the distance and the unit are emptied and the
+ * area is shown (or hidden with the line). 0 arguments when the target has no 6WB HUD, -1 for no such target. */
+int pn_song_args(const char *target, const char *text, int with_hint, char out[][PN_ARG_BYTES]);
+
+/* What the line says `elapsed` seconds into the `total` it is shown: "title - artist" when both fit the HUD
+ * (PN_SONG_ROOM characters), else the title for the first half and the artist for the second. */
+#define PN_SONG_ROOM 24
+#define PN_SONG_BYTES 128
+void pn_song_text(const struct pn_track *track, long elapsed, long total, char *out, size_t capacity);
 
 /* The lane row in the 6WB lane cells (handles 0x23/0x24) of the target's cluster and HUD, or its hide (lanes 0).
  * cells: what is on the displays now (all 0 at start); updated to what the arguments leave there, so keep the old
@@ -59,6 +71,8 @@ struct pn_view {
     unsigned long playing_messages;    /* now playing updates read from the phone */
     int media_error;               /* the last media list was not sent: hudsend's exit code, -1 did not run; 0 sent */
     const struct pn_lane_set *lanes;   /* the lane row now, or 0 */
+    int lanes_on;                  /* the lane row is switched on */
+    int song_on;                   /* the track on the HUD is switched on */
     const char *note;              /* why the hint is held or hidden ("rerouting", "BMW nav"), or "" */
     int hook;                      /* the iAP2 hook: 1 on, 0 off, -1 not known */
     int reconnect;                 /* the hook went in after the iAP2 process started: reconnect the phone */

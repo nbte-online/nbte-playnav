@@ -36,8 +36,9 @@ IMAGE_TILE0 = 58010         # + index in PICTURES (src/playnav_app.cpp kTileImag
 PICTURES = list(nav.ARROWS) + ["roundabout", "camera", "none"]   # tile.txt picture names, in id order
 SIZE = 150                  # the Not_Pad picture is drawn at its own size (Apps uses 150 px)
 WHITE, GREY = (255, 255, 255), (150, 150, 150)
-ARROW_CENTRE = (110, 85)    # middle of the nbte.nav arrow box (x 33..187, y 20..150)
-ARROW_SCALE = 0.8
+ARROW_CENTRE = (110, 80)    # middle of the nbte.nav arrow box (y 14..144)
+ARROW_SCALE = 0.9
+GREY_PART = 0.45            # how solid the road not taken is
 
 
 def inside(polygon, x, y):
@@ -49,20 +50,26 @@ def inside(polygon, x, y):
     return hit
 
 
-def arrow_shape(points):
-    """The nbte.nav polygon placed on the tile canvas."""
+def arrow_shape(shapes):
+    """The nbte.nav arrow placed on the tile canvas: 0 empty, 1 the way to go, GREY_PART the road not taken."""
     cx, cy = ARROW_CENTRE
-    polygon = [((px - cx) * ARROW_SCALE + SIZE / 2, (py - cy) * ARROW_SCALE + SIZE / 2) for px, py in points]
-    return lambda x, y: inside(polygon, x, y)
+    placed = [(GREY_PART if context else 1, [((px - cx) * ARROW_SCALE + SIZE / 2, (py - cy) * ARROW_SCALE + SIZE / 2)
+                                            for px, py in points]) for context, points in shapes]
+
+    def strength(x, y):
+        return max((value for value, polygon in placed if inside(polygon, x, y)), default=0)
+    return strength
 
 
 def roundabout(x, y):
-    """A ring with the way out to the top: the exit number is in the cluster, the tile shows only the kind."""
-    r = math.hypot(x - 75, y - 88)
-    ring = 26 <= r <= 38
-    stem = 64 <= x <= 86 and (y >= 120 or 20 <= y <= 56)
-    head = y < 34 and abs(x - 75) <= (34 - y) * 1.1 and y >= 12
-    return ring or stem or head
+    """In from below, round and out to the top: the way driven solid, the rest of the ring as a road not taken.
+    The exit number is in the cluster, the tile shows only the kind."""
+    r = math.hypot(x - 75, y - 84)
+    stem = 67 <= x <= 83 and (108 <= y <= 137 or 36 <= y <= 60)
+    head = 12 <= y <= 40 and abs(x - 75) <= (y - 12) * 0.75
+    if stem or head or 20 <= r <= 34 and x >= 75:
+        return 1
+    return GREY_PART if 20 <= r <= 34 and x < 62 else 0
 
 
 def camera(x, y):
@@ -73,7 +80,7 @@ def camera(x, y):
     return (body or finder) and not lens or 9 >= math.hypot(x - 75, y - 80)
 
 
-SHAPES = {name: arrow_shape(points) for name, points in nav.ARROWS.items()}
+SHAPES = {name: arrow_shape(shapes) for name, shapes in nav.ARROWS.items()}
 SHAPES.update({"roundabout": roundabout, "camera": camera, "none": arrow_shape(nav.ARROWS["straight"])})
 
 

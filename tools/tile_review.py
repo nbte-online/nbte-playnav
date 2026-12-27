@@ -25,6 +25,7 @@ from nbte.emu import tiles                                                  # no
 
 PICTURE_CASES = [("straight", "800 m  Main St"), ("slight_right", "350 m  Long Avenue"), ("right", "150 m"),
                  ("slight_left", "1.2 km  Ring Rd"), ("left", "50 m  Elm St"), ("uturn", "400 m"),
+                 ("keep_left", "600 m  A3"), ("exit_right", "1.5 km  Exit 12"), ("arrive", "20 m"),
                  ("roundabout", "300 m  A3"), ("camera", "500 m"), ("none", "No route")]
 PROBES = [("right", "999 m  Probe"), ("left", "1 m  Probe")]
 PAD_ENTRY_HINT = 5                      # the pad's entry in Options > Contents of main menu; only a first guess

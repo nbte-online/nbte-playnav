@@ -12,7 +12,6 @@
 
 #define WHITE      4               /* FillColor palette index */
 #define GREY       3
-#define LANE_TILT_FROM  20         /* degrees: a lane angle this far off straight tilts its arrow */
 #define FILLED     3               /* ImageAddPolygon style */
 #define TEXT_LIMIT 32              /* TextareaSetText characters */
 #define UNIT_LIMIT 8
@@ -31,9 +30,12 @@ static void put16(unsigned char **at, unsigned value)
 
 static void add(struct builder *b, unsigned function, const unsigned char *data, int length)
 {
-    char *arg = b->out[b->count++];
-    int n = snprintf(arg, PN_ARG_BYTES, "%x:%x:", (unsigned)b->profile->instance, function);
-    int i;
+    char *arg;
+    int n, i;
+    if (b->count >= PN_MAX_ARGS)     /* no picture gets here; a lost message is better than one written past the end */
+        return;
+    arg = b->out[b->count++];
+    n = snprintf(arg, PN_ARG_BYTES, "%x:%x:", (unsigned)b->profile->instance, function);
     for (i = 0; i < length; i++)
         n += snprintf(arg + n, (size_t)(PN_ARG_BYTES - n), "%02x", (unsigned)data[i]);
 }
@@ -270,20 +272,20 @@ static void add_digits(struct builder *b, const struct pn_hint *hint)
 }
 
 /* ---- the roundabout ---------------------------------------------------------------------------------------------
- * Drawn in the 6WB plane like the arrows (nbte.nav), then taken to the profile with the scale and offset its
- * straight arrow has against the 6WB one, and moved by the owner's HUD layout like an arrow. The ring is twelve
- * quads (the 6WB fills convex polygons only): grey, and white where the car drives, entering at the bottom and
- * going round anticlockwise (traffic on the right) to the exit, which leaves as a white arm with a head; the
- * exit number stands in the ring. */
+ * Drawn in the 6WB plane like the arrows (nbte.nav), then taken to the profile with its scale and offset, and moved
+ * by the owner's HUD layout like an arrow. White is the way driven: in at the bottom, round anticlockwise (traffic on
+ * the right) to the exit, which leaves as an arm with a head; the rest of the ring is grey. */
 #define RING_X 110
 #define RING_Y 88
-#define RING_OUT 28
-#define RING_IN 19
-#define RING_SEGMENTS 12
-#define ARM_HALF 8
-#define HEAD_HALF 17
-#define HEAD_FROM 18                /* beyond the ring: where the arm ends and the head starts */
-#define HEAD_TIP 38
+#define RING_OUT 37
+#define RING_IN 24
+#define RING_STEP 24                /* degrees between the points of an arc */
+#define RING_GAP 32                 /* degrees from the middle of an arm to the grey rest of the ring */
+#define RING_LEAST 30               /* a shorter grey rest would be a dot: left out */
+#define ARM_HALF 9
+#define HEAD_HALF 22
+#define HEAD_FROM 3                /* beyond the ring: where the arm ends and the head starts */
+#define HEAD_TIP 37
 
 struct ring_frame {
     const struct pn_profile *profile;
@@ -308,7 +310,7 @@ static long round_milli(long v) { return (v + (v >= 0 ? 500 : -500)) / 1000; }
 
 static void ring_polygon(struct builder *b, const struct ring_frame *r, int id, const long (*points)[2], int count)
 {
-    unsigned char data[6 + 4 * 8], *at = data;
+    unsigned char data[6 + 4 * PN_ARROW_POINTS], *at = data;
     int i, x, y;
     put16(&at, b->profile->plane); put16(&at, (unsigned)id); *at++ = FILLED; *at++ = (unsigned char)count;
     for (i = 0; i < count; i++) {
@@ -357,79 +359,91 @@ static void fill(struct builder *b, int colour)
     add(b, FILL_COLOR, data, 3);
 }
 
-/* The 6WB plane -> profile mapping: the straight arrow's tip (point 0) and foot (point 3) give scale and offset. */
-static void ring_frame_init(struct ring_frame *r, const struct pn_profile *p, int moved)
+/* The 6WB plane -> profile mapping; (x, y): the point of the 6WB plane the owner's layout scales around. */
+static void ring_frame_init(struct ring_frame *r, const struct pn_profile *p, int x, int y, int moved)
 {
-    const short (*s)[2] = pn_profiles[0].arrows[0].points, (*t)[2] = p->arrows[0].points;
     r->profile = p;
-    r->f1000 = (long)(t[3][1] - t[0][1]) * 1000 / (s[3][1] - s[0][1]);
-    r->dx1000 = (long)t[0][0] * 1000 - s[0][0] * r->f1000;
-    r->dy1000 = (long)t[0][1] * 1000 - s[0][1] * r->f1000;
+    r->f1000 = p->f1000;
+    r->dx1000 = p->dx1000;
+    r->dy1000 = p->dy1000;
     r->moved = 0;
-    ring_map(r, RING_X, RING_Y, &r->cx, &r->cy);
+    ring_map(r, x, y, &r->cx, &r->cy);
     r->moved = moved;
+}
+
+/* A part of the ring, clockwise from one angle to the other, as one outline. */
+static void ring_arc(struct builder *b, const struct ring_frame *r, int id, int from, int to)
+{
+    long q[2 * (360 / RING_STEP + 1)][2];
+    int steps = (to - from + RING_STEP - 1) / RING_STEP, k;
+    if (steps < 1)
+        return;
+    for (k = 0; k <= steps; k++) {
+        int at = from + (to - from) * k / steps;
+        ring_at(at, RING_OUT, 0, q[k]);
+        ring_at(at, RING_IN, 0, q[2 * steps + 1 - k]);
+    }
+    ring_polygon(b, r, id, (const long (*)[2])q, 2 * steps + 2);
+}
+
+/* The exit number in the middle of the ring: one digit or two smaller ones. */
+static void ring_number(struct builder *b, const struct ring_frame *r, int id, const char *number)
+{
+    long q[PN_ARROW_POINTS][2];
+    int digits = (int)strlen(number), high = digits > 1 ? 23 : 30, i, k, n;
+    for (n = 0; n < digits; n++) {
+        const struct pn_drawing *digit = &pn_digits[number[n] - '0'];
+        long left = RING_X * 1000L + (n * 72 - (digits * 72 - 8) / 2) * 10L * high;    /* 64 wide, 8 apart */
+        for (i = 0; i < digit->count; i++) {
+            const struct pn_shape *shape = &pn_shapes[digit->first + i];
+            for (k = 0; k < shape->count; k++) {
+                q[k][0] = left + pn_points[shape->at + k][0] * 10L * high;
+                q[k][1] = RING_Y * 1000L + (pn_points[shape->at + k][1] - 50) * 10L * high;
+            }
+            ring_polygon(b, r, id++, (const long (*)[2])q, shape->count);
+        }
+    }
 }
 
 static void add_roundabout(struct builder *b, const struct pn_hint *hint, int moved)
 {
     const struct pn_profile *p = b->profile;
     struct ring_frame r;
-    long q[4][2];
+    long q[7][2];
     int exit = hint->exit_angle;
-    int k, pass, id = 0, x, y, h, w, digits = hint->exit >= 10 ? 2 : 1;
+    int id = 0;
     char number[4];
-    ring_frame_init(&r, p, moved);
+    ring_frame_init(&r, p, RING_X, RING_Y, moved);
     while (exit > 180)
         exit -= 360;
     while (exit <= -180)
         exit += 360;
-    if (exit > 145)                 /* a U-turn leaves beside the entry, on the left (anticlockwise) */
-        exit = -145;
-    if (exit < -145)
-        exit = -145;
-    for (pass = 0; pass < 2; pass++) {          /* grey first, then the way through in white */
-        fill(b, pass ? WHITE : GREY);
-        for (k = 0; k < RING_SEGMENTS; k++) {
-            int from = k * 360 / RING_SEGMENTS, to = from + 360 / RING_SEGMENTS, middle = (from + to) / 2;
-            int driven;
-            if (middle > 180)
-                middle -= 360;
-            driven = middle >= exit - 360 / RING_SEGMENTS / 2;
-            if (driven != pass)
-                continue;
-            ring_at(from, RING_OUT, 0, q[0]);
-            ring_at(to, RING_OUT, 0, q[1]);
-            ring_at(to, RING_IN, 0, q[2]);
-            ring_at(from, RING_IN, 0, q[3]);
-            ring_polygon(b, &r, id++, (const long (*)[2])q, 4);
-        }
+    if (exit > 135)                 /* a U-turn leaves beside the entry, on the left (anticlockwise) */
+        exit = -135;
+    if (exit < -135)
+        exit = -135;
+    if (p->grey && exit - RING_GAP - (-180 + RING_GAP) > RING_LEAST) {
+        fill(b, p->grey);
+        ring_arc(b, &r, id++, -180 + RING_GAP, exit - RING_GAP);
     }
+    fill(b, WHITE);
+    ring_arc(b, &r, id++, exit, 180);
     /* the entry from below, the exit arm and its head */
     ring_at(180, RING_IN + 2, -ARM_HALF, q[0]);
     ring_at(180, RING_IN + 2, ARM_HALF, q[1]);
-    ring_at(180, RING_OUT + 34, ARM_HALF, q[2]);
-    ring_at(180, RING_OUT + 34, -ARM_HALF, q[3]);
+    ring_at(180, RING_OUT + 19, ARM_HALF, q[2]);
+    ring_at(180, RING_OUT + 19, -ARM_HALF, q[3]);
     ring_polygon(b, &r, id++, (const long (*)[2])q, 4);
     ring_at(exit, RING_IN + 2, -ARM_HALF, q[0]);
     ring_at(exit, RING_OUT + HEAD_FROM, -ARM_HALF, q[1]);
-    ring_at(exit, RING_OUT + HEAD_FROM, ARM_HALF, q[2]);
-    ring_at(exit, RING_IN + 2, ARM_HALF, q[3]);
-    ring_polygon(b, &r, id++, (const long (*)[2])q, 4);
-    ring_at(exit, RING_OUT + HEAD_FROM, -HEAD_HALF, q[0]);
-    ring_at(exit, RING_OUT + HEAD_TIP, 0, q[1]);
-    ring_at(exit, RING_OUT + HEAD_FROM, HEAD_HALF, q[2]);
-    ring_polygon(b, &r, id++, (const long (*)[2])q, 3);
-    /* the exit number in the middle, as the twin digits are drawn */
+    ring_at(exit, RING_OUT + HEAD_FROM, -HEAD_HALF, q[2]);
+    ring_at(exit, RING_OUT + HEAD_TIP, 0, q[3]);
+    ring_at(exit, RING_OUT + HEAD_FROM, HEAD_HALF, q[4]);
+    ring_at(exit, RING_OUT + HEAD_FROM, ARM_HALF, q[5]);
+    ring_at(exit, RING_IN + 2, ARM_HALF, q[6]);
+    ring_polygon(b, &r, id++, (const long (*)[2])q, 7);
     snprintf(number, sizeof number, "%d", hint->exit > 99 ? 99 : hint->exit);
-    h = (int)(22 * r.f1000 / 1000) * (moved ? pn_layout.arrow_size : 100) / 100;
-    if (digits == 2)
-        h = h * 3 / 4;
-    w = digits * glyph_w(h) + (digits - 1) * glyph_gap(h);
-    ring_map(&r, RING_X, RING_Y, &x, &y);
-    x -= w / 2;
-    y -= h / 2;
-    for (k = 0; number[k]; k++)
-        x += glyph(b, p->plane, (unsigned char)number[k], x, y, h);
+    ring_number(b, &r, id, number);
 }
 
 /* ---- the speed camera ------------------------------------------------------------------------------------------
@@ -452,7 +466,7 @@ static void add_camera(struct builder *b, int moved)
     struct ring_frame r;
     long q[8][2];
     int id = 0, cx = RING_X, cy = RING_Y - 10;
-    ring_frame_init(&r, b->profile, moved);
+    ring_frame_init(&r, b->profile, RING_X, RING_Y, moved);
     fill(b, WHITE);
     q[0][0] = (cx - 5) * 1000L; q[0][1] = (cy + 20) * 1000L;          /* the post */
     q[1][0] = (cx + 5) * 1000L; q[1][1] = (cy + 20) * 1000L;
@@ -472,6 +486,39 @@ static void add_camera(struct builder *b, int moved)
     fill(b, WHITE);
     camera_octagon(q, cx - 6, cy, 7, 7, 3);                            /* the lens' middle */
     ring_polygon(b, &r, id++, (const long (*)[2])q, 8);
+}
+
+/* A turn: its filled outlines, the road not taken first. `moved`: around the middle of the arrow's own box. */
+static void add_arrow(struct builder *b, int arrow, int moved)
+{
+    const struct pn_shape *shapes = &pn_shapes[pn_arrows[arrow].first];
+    const short (*all)[2] = &pn_points[shapes[0].at];
+    unsigned char data[6 + 4 * PN_ARROW_POINTS], *at;
+    struct ring_frame r;
+    int count = pn_arrows[arrow].count, total = 0, colour = -1, i, k, x, y;
+    int x0 = all[0][0], x1 = x0, y0 = all[0][1], y1 = y0;
+    for (i = 0; i < count; i++)
+        total += shapes[i].count;
+    for (i = 1; i < total; i++) {
+        x0 = all[i][0] < x0 ? all[i][0] : x0;
+        x1 = all[i][0] > x1 ? all[i][0] : x1;
+        y0 = all[i][1] < y0 ? all[i][1] : y0;
+        y1 = all[i][1] > y1 ? all[i][1] : y1;
+    }
+    ring_frame_init(&r, b->profile, (x0 + x1) / 2, (y0 + y1) / 2, moved);
+    for (i = 0; i < count; i++) {
+        int wanted = shapes[i].context ? b->profile->grey : WHITE;
+        if (!wanted)
+            continue;
+        if (wanted != colour)
+            fill(b, colour = wanted);
+        at = data; put16(&at, b->profile->plane); put16(&at, (unsigned)i); *at++ = FILLED; *at++ = shapes[i].count;
+        for (k = 0; k < shapes[i].count; k++) {
+            ring_map(&r, pn_points[shapes[i].at + k][0], pn_points[shapes[i].at + k][1], &x, &y);
+            put_point(&at, b->profile, x, y);
+        }
+        add(b, IMAGE_ADD_POLYGON, data, (int)(at - data));
+    }
 }
 
 int pn_hud_top;
@@ -502,12 +549,9 @@ static void add_show(struct builder *b, const struct pn_hint *hint, int text_onl
 static void add_show_in(struct builder *b, const struct pn_hint *hint, int text_only)
 {
     const struct pn_profile *p = b->profile;
-    const struct pn_arrow *arrow = &p->arrows[hint->arrow];
-    unsigned char data[6 + 4 * PN_ARROW_POINTS], *at;
-    int i;
+    unsigned char data[4], *at;
     int digits = pn_layout.digits && on_hud(p), moved = on_hud(p) && (pn_layout.arrow_x || pn_layout.arrow_y ||
                                                                         pn_layout.arrow_size != 100);
-    int cx = 0, cy = 0;
     if (text_only) {
         if (digits) {
             add_digits(b, hint);
@@ -517,43 +561,16 @@ static void add_show_in(struct builder *b, const struct pn_hint *hint, int text_
         add_text(b, p->unit, hint->unit, UNIT_LIMIT);
         return;
     }
-    if (moved) {                     /* scale around the middle of the arrow's box, then move */
-        int x0 = 10000, x1 = -10000, y0 = 10000, y1 = -10000;
-        for (i = 0; i < arrow->count; i++) {
-            x0 = arrow->points[i][0] < x0 ? arrow->points[i][0] : x0;
-            x1 = arrow->points[i][0] > x1 ? arrow->points[i][0] : x1;
-            y0 = arrow->points[i][1] < y0 ? arrow->points[i][1] : y0;
-            y1 = arrow->points[i][1] > y1 ? arrow->points[i][1] : y1;
-        }
-        cx = (x0 + x1) / 2;
-        cy = (y0 + y1) / 2;
-    }
     at = data; put16(&at, p->plane);
     add(b, REMOVE_ALL_ITEMS, data, 2);
     at = data; put16(&at, p->plane); *at++ = 0;
     add(b, LINE_WIDTH, data, 3);
-    if (hint->camera) {
+    if (hint->camera)
         add_camera(b, moved);
-        goto shown;
-    }
-    if (hint->exit > 0) {
+    else if (hint->exit > 0)
         add_roundabout(b, hint, moved);
-        goto shown;
-    }
-    at = data; put16(&at, p->plane); *at++ = WHITE;
-    add(b, FILL_COLOR, data, 3);
-    at = data; put16(&at, p->plane); put16(&at, 0); *at++ = FILLED; *at++ = arrow->count;
-    for (i = 0; i < arrow->count; i++) {
-        if (moved) {
-            put_point(&at, p, cx + (arrow->points[i][0] - cx) * pn_layout.arrow_size / 100 + pn_layout.arrow_x,
-                      cy + (arrow->points[i][1] - cy) * pn_layout.arrow_size / 100 + pn_layout.arrow_y);
-            continue;
-        }
-        put16(&at, (unsigned)arrow->points[i][0] & 0xFFFF);
-        put16(&at, (unsigned)arrow->points[i][1] & 0xFFFF);
-    }
-    add(b, IMAGE_ADD_POLYGON, data, (int)(at - data));
-shown:
+    else
+        add_arrow(b, hint->arrow, moved);
     if (!sharing(p)) {               /* the twin is the tachometer's strip while it keeps the top rows */
         at = data; put16(&at, p->twin); put16(&at, p->plane);
         add(b, SWITCH_VISIBILITY, data, 4);
@@ -641,6 +658,42 @@ int pn_hide_args(const char *target_name, char out[][PN_ARG_BYTES])
     return b.count;
 }
 
+int pn_song_args(const char *target_name, const char *text, int with_hint, char out[][PN_ARG_BYTES])
+{
+    const struct pn_target *target = find_target(target_name);
+    struct builder b = { 0, out, 0 };
+    int i;
+    if (!target)
+        return -1;
+    for (i = 0; target->profiles[i] >= 0; i++) {
+        const struct pn_profile *p = b.profile = &pn_profiles[target->profiles[i]];
+        if (!p->street || !on_hud(p))
+            continue;
+        if (text && !with_hint) {
+            unsigned char data[2], *at = data;
+            put16(&at, p->plane);
+            add(&b, REMOVE_ALL_ITEMS, data, 2);
+            at = data;
+            put16(&at, p->twin);
+            if (sharing(p))              /* the twin is the tachometer's strip */
+                add_visibility(&b, p->twin, 1);
+            else
+                add(&b, REMOVE_ALL_ITEMS, data, 2);
+            add_text(&b, p->distance, "", TEXT_LIMIT);
+            add_text(&b, p->unit, "", UNIT_LIMIT);
+            add_visibility(&b, p->distance, 0);
+            add_visibility(&b, p->unit, 0);
+        }
+        if (!text && !with_hint)
+            add_visibility(&b, p->area, 0);
+        add_text(&b, p->street, text ? text : "", TEXT_LIMIT);
+        add_visibility(&b, p->street, text != 0);
+        if (text && !with_hint)
+            add_visibility(&b, p->area, 1);
+    }
+    return b.count;
+}
+
 /* The lane cells (6WB, cluster and HUD alike): 0x23 and 0x24 sit in the same place under the turn picture.
  * Facts measured on a car (F33, 6WB + HUD), not by us: the cluster's lane row is 283 x 40 in its own coordinates;
  * the HUD's is 184 x 17 but drawn at y 73-89 (the coordinates go on below the 120 x 72 picture); both are centred
@@ -649,48 +702,198 @@ int pn_hide_args(const char *target_name, char out[][PN_ARG_BYTES])
 #define LANE_CELL_A 0x24
 #define LANE_CELL_B 0x23
 
+/* The row is a piece of road seen from behind the wheel: solid edges, dashes between the lanes, the lane to take
+ * filled. Sizes in pixels of the display. */
 struct lane_geometry {
-    int width, top;                /* the cell's drawable width; y of the arrows' tips */
-    int arrow_w, arrow_h, pitch;   /* one lane arrow, and the step from one to the next */
+    int width, top, bottom;        /* the cell's drawable width; first and last row of the road */
+    int across, along;             /* arrow drawing -> display, thousandths: over the road and into the distance */
+    int least, margin, line;       /* narrowest lane when there is room; free beside an arrow; line width less one */
 };
 
-static const struct lane_geometry cluster_lanes = { 283, 4, 20, 32, 30 };
-static const struct lane_geometry hud_lanes = { 184, 74, 10, 14, 16 };
+#define LANE_STEM    32            /* x of the stem all lane drawings share */
+#define LANE_BOTTOM  35            /* y of its foot */
+#define LANE_FAR     800           /* thousandths of its width the road has at the far end */
+#define LANE_ROAD    GREY          /* dark grey, dark red at night */
+#define LANE_TAKE    5             /* orange, orange or red at night */
+#define LANE_LINES   WHITE         /* also the way to go; index 6, white in one car, is orange on orange elsewhere */
+#define LANE_OTHER   2             /* light grey, orange at night: the arrows of the other lanes */
+#define LANE_UTURN    4            /* directions: 0 straight, 1 slight, 2 turn, 3 sharp, 4 U-turn; < 0 to the left */
 
-/* An up arrow for one lane, left edge at x; tilt -1 leans it left, 1 right (the head moves, the foot stays). */
-static int lane_arrow(unsigned char *at, const struct lane_geometry *g, int x, int tilt)
+static const struct lane_geometry cluster_lanes = { 283, 3, 39, 1000, 830, 50, 10, 2 };
+static const struct lane_geometry hud_lanes = { 184, 73, 89, 480, 380, 26, 5, 1 };
+
+/* One lane: bit (direction + LANE_UTURN) for every direction it allows, and for those to drive now. */
+struct lane_picture {
+    unsigned all, wanted;
+    int left, right;               /* its extent, in units of the drawings from the stem */
+};
+
+/* The same limits as pn_arrow_of. 180 degrees has no side: a U-turn to the left, as in right-hand traffic. */
+static int lane_direction(int angle)
 {
-    int w = g->arrow_w, h = g->arrow_h, head = h * 2 / 5, half = w / 5, i;
-    int shape[7][2] = { {w / 2, 0}, {w, head}, {w / 2 + half, head}, {w / 2 + half, h}, {w / 2 - half, h},
-                        {w / 2 - half, head}, {0, head} };
-    unsigned char *start = at;
-    for (i = 0; i < 7; i++) {
-        int px = x + shape[i][0] + tilt * (h - shape[i][1]) * w / (2 * h);
-        put16(&at, (unsigned)px & 0xFFFF);
-        put16(&at, (unsigned)(g->top + shape[i][1]));
-    }
-    return (int)(at - start);
+    int off = angle < 0 ? -angle : angle;
+    int kind = off < 20 ? 0 : off < 65 ? 1 : off < 115 ? 2 : off < 165 ? 3 : LANE_UTURN;
+    return angle < 0 || off >= 180 ? -kind : kind;
 }
 
-/* Empties `cell` and draws the row into it: the way to go filled white (palette 4; orange at night), lanes not to
- * take filled grey (3; dark red at night). Good and preferred look the same: the 6WB has no outlines to tell them
- * apart, and a third colour would be guesswork. */
+/* The drawing of a direction. Next to others it leaves the stem lower; a plain turn only when something goes up
+ * above it (straight or slight), so left + right is a T and a turn over a U-turn stays on top. */
+static const struct pn_shape *lane_shape(int direction, unsigned all)
+{
+    int kind = direction < 0 ? -direction : direction;
+    int others = (all & (all - 1)) != 0, upward = (all & (7u << (LANE_UTURN - 1))) != 0;
+    int drawing = PN_LANE_STRAIGHT + kind;
+    if (kind && (kind == 2 ? upward : others))
+        drawing += PN_LANE_SLIGHT_RIGHT_BESIDE - PN_LANE_SLIGHT_RIGHT;
+    return &pn_shapes[pn_lane_arrows[drawing].first];
+}
+
+static void lane_picture(struct lane_picture *out, const struct pn_lane *lane)
+{
+    int i, direction;
+    out->all = out->wanted = 0;
+    for (i = 0; i < lane->angle_count; i++)
+        out->all |= 1u << (lane_direction(lane->angles[i]) + LANE_UTURN);
+    if (lane->has_highlight)
+        out->wanted = 1u << (lane_direction(lane->highlight) + LANE_UTURN);
+    out->all |= out->wanted;
+    if (!out->all)
+        out->all = 1u << LANE_UTURN;                      /* no angle at all: straight on */
+    if (lane->status == PN_LANE_NOT_GOOD)
+        out->wanted = 0;
+    else if (!out->wanted)
+        out->wanted = out->all;
+    out->left = out->right = 0;
+    for (direction = -LANE_UTURN; direction <= LANE_UTURN; direction++) {
+        const struct pn_shape *shape = lane_shape(direction, out->all);
+        if (!(out->all & 1u << (direction + LANE_UTURN)))
+            continue;
+        for (i = 0; i < shape->count; i++) {
+            int x = (pn_points[shape->at + i][0] - LANE_STEM) * (direction < 0 ? -1 : 1);
+            out->left = x < out->left ? x : out->left;
+            out->right = x > out->right ? x : out->right;
+        }
+    }
+}
+
+/* Thousandths to whole pixels, to the nearest. */
+static int lane_pixels(int thousandths)
+{
+    return thousandths < 0 ? -((-thousandths + 500) / 1000) : (thousandths + 500) / 1000;
+}
+
+/* x on the display of a point of the road: `lateral` thousandths of a pixel right of its middle at the near end. */
+static int road_x(const struct lane_geometry *g, int lateral, int y)
+{
+    int narrow = (1000 - LANE_FAR) * (g->bottom - y) / (g->bottom - g->top);
+    return g->width / 2 + lane_pixels(lateral / 1000 * (1000 - narrow) + lateral % 1000 * (1000 - narrow) / 1000);
+}
+
+/* The road between two laterals and two rows. line: a stripe this wide from `left` on, the same at both ends. */
+static void road_piece(struct builder *b, unsigned cell, const struct lane_geometry *g, int left, int right,
+                       int far, int near, int line, int *item)
+{
+    unsigned char data[6 + 4 * 4], *at = data;
+    int x[4], y[4], i;
+    x[0] = road_x(g, left, near); x[1] = road_x(g, left, far);
+    x[2] = line ? x[1] + line : road_x(g, right, far);
+    x[3] = line ? x[0] + line : road_x(g, right, near);
+    y[0] = y[3] = near; y[1] = y[2] = far;
+    put16(&at, cell); put16(&at, (unsigned)(*item)++); *at++ = FILLED; *at++ = 4;
+    for (i = 0; i < 4; i++) { put16(&at, (unsigned)x[i] & 0xFFFF); put16(&at, (unsigned)y[i]); }
+    add(b, IMAGE_ADD_POLYGON, data, (int)(at - data));
+}
+
+static void lane_color(struct builder *b, unsigned cell, int color)
+{
+    unsigned char data[3], *at = data;
+    put16(&at, cell); *at = (unsigned char)color;
+    add(b, FILL_COLOR, data, 3);
+}
+
+/* The directions `which` of one lane, its middle at `lateral`; across, along: the scale of this row. */
+static void lane_polygons(struct builder *b, unsigned cell, const struct lane_geometry *g,
+                          const struct lane_picture *lane, unsigned which, int lateral, int across, int along,
+                          int *item)
+{
+    int direction, i, foot = g->bottom - (g->bottom - g->top - lane_pixels(LANE_BOTTOM * along)) / 2;
+    for (direction = -LANE_UTURN; direction <= LANE_UTURN; direction++) {
+        unsigned char data[6 + 4 * PN_ARROW_POINTS], *at = data;
+        const struct pn_shape *shape = lane_shape(direction, lane->all);
+        if (!(which & 1u << (direction + LANE_UTURN)))
+            continue;
+        put16(&at, cell); put16(&at, (unsigned)(*item)++); *at++ = FILLED; *at++ = shape->count;
+        for (i = 0; i < shape->count; i++) {
+            int x = (pn_points[shape->at + i][0] - LANE_STEM) * (direction < 0 ? -1 : 1);
+            int y = foot - lane_pixels((LANE_BOTTOM - pn_points[shape->at + i][1]) * along);
+            put16(&at, (unsigned)road_x(g, lateral + (2 * x - lane->left - lane->right) * across / 2, y) & 0xFFFF);
+            put16(&at, (unsigned)y);
+        }
+        add(b, IMAGE_ADD_POLYGON, data, (int)(at - data));
+    }
+}
+
+/* The road without arrows: surface, the lanes to take (bits of `take`), edges and dashes. */
+static void lane_road(struct builder *b, unsigned cell, const struct lane_geometry *g, int count, int pitch,
+                      unsigned take, int *item)
+{
+    int edge = count * pitch * 500, k, dash = (g->bottom - g->top) * 2 / 5;
+    lane_color(b, cell, LANE_ROAD);
+    road_piece(b, cell, g, -edge, edge, g->top, g->bottom, 0, item);
+    lane_color(b, cell, LANE_TAKE);
+    for (k = 0; k < count; k++)
+        if (take & 1u << k)
+            road_piece(b, cell, g, k * pitch * 1000 - edge, (k + 1) * pitch * 1000 - edge, g->top, g->bottom, 0, item);
+    lane_color(b, cell, LANE_LINES);
+    for (k = 0; k <= count; k++) {
+        int at = k * pitch * 1000 - edge - (k == count ? g->line * 1000 : 0);
+        if (k == 0 || k == count) {
+            road_piece(b, cell, g, at, at, g->top, g->bottom, g->line, item);
+            continue;
+        }
+        road_piece(b, cell, g, at, at, g->top, g->top + dash, g->line, item);
+        road_piece(b, cell, g, at, at, g->bottom - dash, g->bottom, g->line, item);
+    }
+}
+
+/* Empties `cell` and draws the row into it. The lanes to take are the preferred ones, or the good ones when the phone
+ * prefers none; a good lane beside preferred ones only gets the white arrow. The phone does not say in which lane the
+ * car is, so nothing here marks that. Lanes too many for the cell get narrower, with smaller arrows. */
 static void lane_row(struct builder *b, unsigned cell, const struct lane_geometry *g, const struct pn_lane_set *lanes)
 {
-    unsigned char data[8 + 4 * 7], *at;
-    int count = lanes->count < PN_LANES ? lanes->count : PN_LANES, k;
-    int x = (g->width - (count * g->pitch - (g->pitch - g->arrow_w))) / 2;
-    at = data; put16(&at, cell);
+    struct lane_picture pictures[PN_LANES];
+    int count = lanes->count < PN_LANES ? lanes->count : PN_LANES, widest = 1, item = 0, k, pass, pitch;
+    int across = g->across, along = g->along;
+    unsigned good = 0, take = 0;
+    unsigned char data[2], *at = data;
+    put16(&at, cell);
     add(b, REMOVE_ALL_ITEMS, data, 2);
+    if (count < 1)
+        return;
     for (k = 0; k < count; k++) {
-        const struct pn_lane *lane = &lanes->lanes[k];
-        int direction = lane->has_highlight ? lane->highlight : lane->angle_count ? lane->angles[0] : 0;
-        int tilt = direction >= LANE_TILT_FROM ? 1 : direction <= -LANE_TILT_FROM ? -1 : 0;
-        at = data; put16(&at, cell); *at++ = lane->status == PN_LANE_NOT_GOOD ? GREY : WHITE;
-        add(b, FILL_COLOR, data, 3);
-        at = data; put16(&at, cell); put16(&at, (unsigned)k); *at++ = FILLED; *at++ = 7;
-        at += lane_arrow(at, g, x + k * g->pitch, tilt);
-        add(b, IMAGE_ADD_POLYGON, data, (int)(at - data));
+        lane_picture(&pictures[k], &lanes->lanes[k]);
+        if (pictures[k].right - pictures[k].left > widest)
+            widest = pictures[k].right - pictures[k].left;
+        good |= lanes->lanes[k].status != PN_LANE_NOT_GOOD ? 1u << k : 0;
+        take |= lanes->lanes[k].status == PN_LANE_PREFERRED ? 1u << k : 0;
+    }
+    take = take ? take : good;
+    pitch = lane_pixels(widest * across) + g->margin;
+    pitch = pitch < g->least ? g->least : pitch;
+    if (pitch * count > g->width - 3)
+        pitch = (g->width - 3) / count;
+    if (widest * across > (pitch - g->margin) * 1000) {
+        across = (pitch - g->margin) * 1000 / widest;
+        along = (along + along * across / g->across) / 2;
+    }
+    lane_road(b, cell, g, count, pitch, take, &item);
+    for (pass = 0; pass < 3; pass++) {     /* other lanes and directions; those of a filled lane; the way to go */
+        lane_color(b, cell, pass == 0 ? LANE_OTHER : pass == 1 ? LANE_ROAD : LANE_LINES);
+        for (k = 0; k < count; k++) {
+            unsigned other = pictures[k].all & ~pictures[k].wanted, filled = take >> k & 1;
+            unsigned which = pass == 2 ? pictures[k].wanted : (unsigned)pass == filled ? other : 0;
+            lane_polygons(b, cell, g, &pictures[k], which, (2 * k + 1 - count) * pitch * 500, across, along, &item);
+        }
     }
 }
 
@@ -756,8 +959,10 @@ void pn_lane_text(const struct pn_lane_set *lanes, char *out, size_t capacity)
 
 const char *pn_arrow_text(int arrow)
 {
-    static const char *const texts[PN_ARROW_COUNT] = { "straight", "slight right", "right", "slight left", "left",
-                                                       "U-turn" };
+    static const char *const texts[PN_ARROW_COUNT] = {
+        "straight", "slight right", "right", "slight left", "left", "U-turn", "sharp right", "sharp left",
+        "keep right", "keep left", "exit right", "exit left", "right at the end", "left at the end", "merge",
+        "U-turn right", "arrival", "arrival, right", "arrival, left" };
     return arrow >= 0 && arrow < PN_ARROW_COUNT ? texts[arrow] : "?";
 }
 
@@ -790,6 +995,7 @@ static size_t pad_text(char *out, size_t capacity, const char *text, int charact
 
 void pn_tile(const struct pn_hint *hint, char *out, size_t capacity)
 {
+    static const char *const names[] = { PN_ARROW_NAMES };
     char whole[256], line[4 * PN_TILE_ROOM + 1];
     const char *picture;
     if (!hint) {
@@ -797,7 +1003,7 @@ void pn_tile(const struct pn_hint *hint, char *out, size_t capacity)
         return;
     }
     picture = hint->camera ? "camera" : hint->exit ? "roundabout"
-              : pn_arrow_names[hint->arrow >= 0 && hint->arrow < PN_ARROW_COUNT ? hint->arrow : 0];
+              : names[hint->arrow >= 0 && hint->arrow < PN_ARROW_COUNT ? hint->arrow : 0];
     snprintf(whole, sizeof whole, "%s%s%s%s%s", hint->distance, hint->unit ? " " : "", hint->unit ? hint->unit : "",
              hint->road[0] ? "  " : "", hint->road);
     pad_text(line, sizeof line, whole, PN_TILE_ROOM);
@@ -827,6 +1033,24 @@ static void cut_text(char *out, size_t capacity, const char *text, int character
         n--;
     memcpy(out, text, n);
     out[n] = 0;
+}
+
+static int characters_of(const char *text)
+{
+    int n = 0;
+    for (; *text; text++)
+        n += ((unsigned char)*text & 0xC0) != 0x80;
+    return n;
+}
+
+void pn_song_text(const struct pn_track *track, long elapsed, long total, char *out, size_t capacity)
+{
+    const char *title = track->title, *artist = track->artist;
+    if (artist[0] && characters_of(title) + 3 + characters_of(artist) <= PN_SONG_ROOM) {
+        snprintf(out, capacity, "%s - %s", title, artist);
+        return;
+    }
+    cut_text(out, capacity, artist[0] && elapsed * 2 >= total ? artist : title, PN_SONG_ROOM);
 }
 
 void pn_screen(const struct pn_view *view, char *out, size_t capacity)
@@ -878,10 +1102,11 @@ void pn_screen(const struct pn_view *view, char *out, size_t capacity)
         cut_text(title, sizeof title, view->track->title, 31 - (int)strlen(place) - (place[0] ? 7 : 6));
         snprintf(media, sizeof media, "Track%s%s: %s", place[0] ? " " : "", place, title);
     }
-    /* seven status lines, then the two button labels (T41: the state in the button itself) */
+    /* seven status lines, then the button labels (T41: the state in the button itself) */
     snprintf(out, capacity, "Hints on cluster: %s (%s)\n%s\n%s\n%s\n%s\nSent %lu, failed %lu%s\n%s\n"
-             "Hints: %s\nTrack on cluster: %s\n",
+             "Hints: %s\nTrack on cluster: %s\nLanes: %s\nTrack on HUD: %s\n",
              view->enabled ? "on" : "off", view->target, phone, now, road, media, view->sent, view->failed,
              view->shown ? ", shown" : "", view->last_result[0] ? view->last_result : " ",
-             view->enabled ? "on" : "off", view->media ? "on" : "off");
+             view->enabled ? "on" : "off", view->media ? "on" : "off", view->lanes_on ? "on" : "off",
+             view->song_on ? "on" : "off");
 }

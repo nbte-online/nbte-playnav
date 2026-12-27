@@ -1,0 +1,17 @@
+{
+  "name": "PlayNav",
+  "version": "0.9.0",
+  "sha256": "6f09642382b307df5acf6e164190606d9928178770b02e3ce8099a2cb8a07d63",
+  "bytes": 285287,
+  "files": 10,
+  "released": "2026-12-27",
+  "notes": [
+    "New drawn arrows and roundabouts with the exit number; the road not taken in grey",
+    "Lanes drawn as a road, the lane to take in orange; a Lanes switch",
+    "The playing song on the HUD for 8 seconds after it changes; a Track on HUD switch",
+    "No more hang after a Waze hint; a leftover hint is cleared at start",
+    "The CarPlay route is no longer a type of the ConnectedDrive card"
+  ],
+  "requires": [],
+  "commit": "f537b2c16c74383ba8bea6f266a32b066371d073"
+}

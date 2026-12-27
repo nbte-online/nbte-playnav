@@ -26,6 +26,7 @@
 #define ROAD_AFTER     4
 #define BETWEEN_TEXT   6           /* distance from the maneuver before, display string */
 #define BETWEEN_UNIT   7
+#define DRIVING_SIDE   8
 #define EXIT_ANGLE     11
 /* LaneGuidanceInformation parameters; a LaneInformation is a parameter list of its own */
 #define LANE_SET_INDEX   1
@@ -48,6 +49,7 @@
 
 #define SLIGHT_FROM 20             /* degrees off straight ahead */
 #define TURN_FROM   65
+#define SHARP_FROM 115
 #define UTURN_FROM  165
 
 static const char *const g_units[] = { "km", "mi", "m", "yd", "ft" };
@@ -88,37 +90,45 @@ static void text(char *out, int capacity, const unsigned char *data, int length)
     out[n] = 0;
 }
 
-int pn_arrow_of(int type, int has_angle, int exit_angle)
+int pn_arrow_of(int type, int has_angle, int exit_angle, int left_traffic)
 {
-    int turn;
+    int turn = !has_angle ? 0 : exit_angle < 0 ? -exit_angle : exit_angle, right = exit_angle > 0;
     switch (type) {
-    case 1: case 20: case 47: return PN_LEFT;
-    case 2: case 21: case 48: return PN_RIGHT;
+    case 1: return PN_LEFT;
+    case 2: return PN_RIGHT;
+    case 3: case 51: return PN_STRAIGHT;
+    case 4: case 18: case 19: case 26: return left_traffic ? PN_UTURN_RIGHT : PN_UTURN;
+    case 8:                         /* an off-ramp leaves on the side cars drive on, unless the angle says */
+        return (turn ? right : !left_traffic) ? PN_EXIT_RIGHT : PN_EXIT_LEFT;
+    case 10: case 12: case 27: return PN_ARRIVE;
+    case 13: case 52: return PN_KEEP_LEFT;
+    case 14: case 53: return PN_KEEP_RIGHT;
+    case 20: return PN_END_LEFT;
+    case 21: return PN_END_RIGHT;
+    case 22: return PN_EXIT_LEFT;
+    case 23: return PN_EXIT_RIGHT;
+    case 24: return PN_ARRIVE_LEFT;
+    case 25: return PN_ARRIVE_RIGHT;
+    case 47: return PN_SHARP_LEFT;
+    case 48: return PN_SHARP_RIGHT;
     case 49: return PN_SLIGHT_LEFT;
     case 50: return PN_SLIGHT_RIGHT;
-    case 4: case 18: case 26: return PN_UTURN;
-    case 51: return PN_STRAIGHT;
     }
-    if (!has_angle)
-        return PN_STRAIGHT;
-    turn = exit_angle < 0 ? -exit_angle : exit_angle;
     if (turn < SLIGHT_FROM)
-        return PN_STRAIGHT;
+        return type == 9 ? PN_MERGE : PN_STRAIGHT;            /* an on-ramp that goes on ahead joins the highway */
     if (turn >= UTURN_FROM)
-        return PN_UTURN;
-    if (exit_angle > 0)
-        return turn >= TURN_FROM ? PN_RIGHT : PN_SLIGHT_RIGHT;
-    return turn >= TURN_FROM ? PN_LEFT : PN_SLIGHT_LEFT;
+        return left_traffic ? PN_UTURN_RIGHT : PN_UTURN;
+    if (turn >= SHARP_FROM)
+        return right ? PN_SHARP_RIGHT : PN_SHARP_LEFT;
+    if (turn >= TURN_FROM)
+        return right ? PN_RIGHT : PN_LEFT;
+    return right ? PN_SLIGHT_RIGHT : PN_SLIGHT_LEFT;
 }
 
 int pn_arrow_known(int type)
 {
-    switch (type) {
-    case 1: case 2: case 3: case 4: case 18: case 20: case 21: case 26:
-    case 47: case 48: case 49: case 50: case 51:
-        return 1;
-    }
-    return pn_exit_of(type) > 0;
+    return (type >= 1 && type <= 4) || type == 10 || (type >= 12 && type <= 14) || (type >= 18 && type <= 27)
+           || (type >= 47 && type <= 53) || pn_exit_of(type) > 0;
 }
 
 const char *pn_maneuver_name(int type)
@@ -336,6 +346,9 @@ static void apply_maneuver_update(struct pn_session *session, const unsigned cha
         case MANEUVER_TYPE:
             maneuver->has_type = 1;
             maneuver->type = (int)number(data, size);
+            break;
+        case DRIVING_SIDE:
+            maneuver->left_traffic = angle(data, size) == 1;
             break;
         case EXIT_ANGLE:
             maneuver->has_angle = 1;
@@ -647,7 +660,8 @@ int pn_hint(const struct pn_session *session, struct pn_hint *hint)
         }
     }
     memset(hint, 0, sizeof *hint);   /* the caller's is on its stack: a left-over `camera` drew every turn as one */
-    hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle);
+    hint->arrow = pn_arrow_of(maneuver->type, maneuver->has_angle, maneuver->exit_angle,
+                              maneuver->left_traffic);
     hint->exit = pn_exit_of(maneuver->type);
     hint->exit_angle = maneuver->has_angle ? maneuver->exit_angle : pn_arrow_angle(hint->arrow);
     snprintf(hint->distance, sizeof hint->distance, "%s", distance);

@@ -26,8 +26,11 @@
  *                                         between routes (iOS sends route state 0 / rerouting between two routes)
  *   wait_s=3                              keep the last hint this long while the new current maneuver is named but
  *                                         not described yet (its ManeuverUpdate comes after the RouteGuidanceUpdate)
- *   lanes=off | on                        the lane row in the 6WB lane cells of the cluster and the HUD; default
- *                                         off: the cells' sizes are measurements from another car, not ours
+ *   lanes=on | off                        the lane row in the 6WB lane cells of the cluster and the HUD, before the
+ *                                         owner used the screen's switch; default on
+ *   song=on | off                         the playing track on the 6WB HUD (the street line), before the owner used
+ *                                         the screen's switch; default on
+ *   song_s=8                              for so many seconds after it changed; 0 = never
  *   street=off | on                       street after the maneuver on the 6WB cluster and HUD, default off
  *   session_process=mm-ipod               the iAP2 process: when it was running and is gone, the CarPlay session
  *                                         ended and the hint goes at once; empty = do not watch (default on QNX
@@ -57,7 +60,10 @@
  *   hook-flip  exists = turn the iAP2 hook over once: the daemon removes it and turns the hook on when it is off,
  *          off when it is on (like hook-on / hook-off; the link is in RAM). No button since 0.5.3: hook=auto
  *   media  exists = the media list is switched on (the screen's second button; media=on sets the initial default)
- *   hud    exists = a hint is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
+ *   lanes  exists = the lane row is switched on (the screen's third button; lanes= sets the initial default)
+ *   song   exists = the track on the HUD is switched on (the screen's fourth button; song= sets the initial default)
+ *   shown  exists = something of ours is on the displays: 1 a hint, "song" the track (hidden at the next start)
+ *   hud    exists = a hint or the track is on the HUD (apps/hudtach gives way); PlayNav creates and removes it
  *   yield  exists = the BMW navigation guides on the cluster: PlayNav hides its hint and stays out until it is
  *          gone (the screen plugin creates it from the HMI's RG_GuidanceActive value; the daemon only reads it)
  *   displays  target=auto: the target found (delete it and restart PlayNav to look again)
@@ -86,14 +92,16 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.8.8"
+#define PN_VERSION "0.9.0"
 #define PROCESS_CHECK_S 2
 #define POLL_US 200000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
 #define LAYOUT_TICKS 5                                  /* re-read about once a second */
 #define STREAM_LIMIT (256 * 1024)
 #define RETRY_S 3                    /* wait this long after a failed send */
-#define HUDSEND_TIMEOUT "6"
+#define PROBE_TIMEOUT "6"            /* hudsend -t: a display that is waking up takes its time */
+#define HUDSEND_MESSAGES 64         /* HS_MAX_MESSAGES of hudsend: more in one call is refused */
+#define SEND_TIMEOUT "3"             /* a whole hint takes about a second when every message is answered */
 #define SIGNAL_TERMINATE 15
 #define RECORD_TYPES 32              /* each maneuver type is recorded once per start */
 #define RECORD_LIMIT (32 * 1024)     /* maneuvers.log stops growing here: it lives on flash */
@@ -127,7 +135,9 @@ static int g_grab_pid;               /* the child saving a frame (playnav-qnx gr
 static char g_self[200];             /* this program, to start the child */
 static long g_stale_s = 60;
 static long g_grace_s = 8, g_wait_s = 3;
-static int g_lanes;                  /* lanes=on */
+static int g_lanes = 1;              /* lanes=on: the switch before the owner used it */
+static int g_song = 1;               /* song=on: the same for the track on the HUD */
+static long g_song_s = 8;
 static int g_tx4;                    /* hudsend gets -x 4: the cluster refused transmission type 0 (code 41) */
 #ifdef QNX_TARGET
 static char g_session_process[48] = "mm-ipod";
@@ -161,6 +171,8 @@ static int g_hook = 1;               /* hook=auto|on: follows the hints switch; 
 static char g_hook_binary[200] = "/opt/conn/bin/carplay/mm-ipod";
 static int g_track_shown;            /* the media list is on the cluster */
 static struct pn_track g_shown_track;
+static int g_song_shown;             /* the track is on the HUD */
+static char g_song_text[PN_SONG_BYTES];        /* what its line says */
 static int g_media_error;            /* the last list was not sent: hudsend's exit code, -1 it did not run */
 static long g_media_retry_at;
 static char g_list_args[PN_LIST_ARGS][PN_LIST_ARG_BYTES];
@@ -314,6 +326,10 @@ static void load_config(void)
                 g_wait_s = strtol(value, 0, 10);
             else if (!strcmp(key, "lanes"))
                 g_lanes = !strcmp(value, "on");
+            else if (!strcmp(key, "song"))
+                g_song = !strcmp(value, "on");
+            else if (!strcmp(key, "song_s"))
+                g_song_s = strtol(value, 0, 10);
             else if (!strcmp(key, "street"))
                 pn_street = !strcmp(value, "on");
             else if (!strcmp(key, "session_process") && strlen(value) < sizeof g_session_process)
@@ -378,25 +394,77 @@ static int send_to_sink(char **args, int count, const char *host)
     return 0;
 }
 
+/* ---- child processes ---------------------------------------------------------------------------------------- *
+ * The loop must never wait for a child without a limit: one that hangs in a driver would freeze the hint on the
+ * displays, and not even "hints off" could take it away. */
+#ifdef QNX_TARGET
+#define WAIT_NOHANG QM_WNOHANG
+#else
+#define WAIT_NOHANG WNOHANG
+#endif
+#define SIGNAL_KILL 9
+#define WAIT_STEP_MS 5
+#define KILL_WAIT_MS 500
+
+/* 1 when the child ended within limit_ms. */
+static int ended_within(int pid, int *status, long limit_ms)
+{
+    long waited;
+    for (waited = 0; ; waited += WAIT_STEP_MS) {
+        int got = waitpid(pid, status, WAIT_NOHANG);
+        if (got < 0 && status)
+            *status = 127 << 8;                          /* not our child any more: nothing known of its end */
+        if (got != 0)
+            return 1;
+        if (waited >= limit_ms)
+            return 0;
+        usleep(WAIT_STEP_MS * 1000);
+    }
+}
+
+/* Waits limit_ms, then kills. 1: it ended by itself, 0: killed, -1: not even that ended it (stuck in a driver). */
+static int wait_or_kill(int pid, int *status, long limit_ms)
+{
+    if (ended_within(pid, status, limit_ms))
+        return 1;
+    kill(pid, SIGNAL_KILL);
+    return ended_within(pid, status, KILL_WAIT_MS) ? 0 : -1;
+}
+
+#define HUDSEND_LIMIT_MS 8000        /* over both timeouts: hudsend normally ends itself */
+static int g_hudsend_stuck;          /* a hudsend that did not end even when killed */
+
+static void read_answers(int fd, char *out, size_t out_size)
+{
+    size_t got = 0;
+    ssize_t r;
+    while (got + 1 < out_size && (r = read(fd, out + got, out_size - 1 - got)) > 0)
+        got += (size_t)r;
+    out[got] = 0;
+}
+
 /* hudsend's exit status: 0 every message answered, 1 an error answer, 2 setup failed, 3 timed out; -1 not started.
  * out (may be 0): what hudsend printed (the answers: "inst 0 fkt c04: ResultAck 00 1f ..."), at most out_size-1
  * bytes. On the host it runs <dir>/hudsend too (tests put a fake one there); without one it does not start. */
-static int run_hudsend_out(char **args, int count, const char *host, char *out, size_t out_size)
+static int run_hudsend_out(char **args, int count, const char *host, const char *timeout, char *out, size_t out_size)
 {
-    static char program[260], name[] = "hudsend", t[] = "-t", seconds[] = HUDSEND_TIMEOUT, n[] = "-n",
+    static char program[260], name[] = "hudsend", t[] = "-t", seconds[4], n[] = "-n",
                 client[] = "nbte-playnav", h[] = "-H", host_word[24], x[] = "-x", four[] = "4";
     static char env_path[] = "PATH=/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin";
     static char env_lib[] = "LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/opt/sys/lib";
     static char env_sock[80];
     char *argv[10 + PN_MAX_ARGS], *envp[4];
     const char *sock = getenv("SOCK");
-    int null_fd, pipe_fd[2] = { -1, -1 }, pid, status = 0, i, envc = 0, argc = 5;
-    size_t got = 0;
+    int null_fd, pipe_fd[2] = { -1, -1 }, pid, status = 0, ended = 0, i, envc = 0, argc = 5;
     snprintf(program, sizeof program, "%s/hudsend", g_dir);
+    snprintf(seconds, sizeof seconds, "%s", timeout);
     if (out && out_size)
         out[0] = 0;
     if (access(program, 0) != 0)
         return -1;
+    if (g_hudsend_stuck && !ended_within(g_hudsend_stuck, &status, 0))
+        return -1;
+    g_hudsend_stuck = status = 0;
     argv[0] = name; argv[1] = t; argv[2] = seconds; argv[3] = n; argv[4] = client;
     if (host) {
         snprintf(host_word, sizeof host_word, "%s", host);
@@ -443,28 +511,37 @@ static int run_hudsend_out(char **args, int count, const char *host, char *out, 
     close(null_fd);
     if (pipe_fd[1] >= 0)
         close(pipe_fd[1]);
-    if (pid > 0 && pipe_fd[0] >= 0) {
-        ssize_t r;
-        char drop[256];
-        while ((r = read(pipe_fd[0], got + 1 < out_size ? out + got : drop,
-                         got + 1 < out_size ? out_size - 1 - got : sizeof drop)) > 0)
-            if (got + 1 < out_size)
-                got += (size_t)r;
-        out[got] = 0;
-    }
+    if (pid > 0)
+        ended = wait_or_kill(pid, &status, HUDSEND_LIMIT_MS);
+    if (ended > 0 && pipe_fd[0] >= 0)        /* after its end: the few lines it prints fit into the pipe */
+        read_answers(pipe_fd[0], out, out_size);
     if (pipe_fd[0] >= 0)
         close(pipe_fd[0]);
-    if (pid <= 0)
-        return -1;
-    if (waitpid(pid, &status, 0) != pid)
+    if (pid > 0 && ended <= 0)
+        log_line("hudsend %d hung, %s", pid, ended ? "not even killed: no more are started until it ends" : "killed");
+    if (ended < 0)
+        g_hudsend_stuck = pid;
+    if (ended <= 0)
         return -1;
     return (status & 0x7F) ? -1 : ((status >> 8) & 0xFF) == 127 ? -1 : (status >> 8) & 0xFF;
 }
 
+/* The cluster leaves about one message in 500 unanswered (seen on the real 6WB firmware), and the rest of the hint is
+ * then never sent: a half-drawn arrow. Drawing the same hint twice does no harm, so it goes again at once. A row of
+ * many lanes for two displays is longer than one hudsend takes (exit 2, nothing sent): it goes in parts. */
 static int run_hudsend(char **args, int count, const char *host)
 {
 #ifdef QNX_TARGET
-    return run_hudsend_out(args, count, host, 0, 0);
+    int code = 0;
+    while (count > 0 && code == 0) {
+        int part = count > HUDSEND_MESSAGES ? HUDSEND_MESSAGES : count;
+        code = run_hudsend_out(args, part, host, SEND_TIMEOUT, 0, 0);
+        if (code == 3)
+            code = run_hudsend_out(args, part, host, SEND_TIMEOUT, 0, 0);
+        args += part;
+        count -= part;
+    }
+    return code;
 #else
     (void)args;
     (void)count;
@@ -494,6 +571,8 @@ static int g_partial_asks = PARTIAL_ASKS;   /* left: every ask of a missing disp
 
 /* 0 answered, 1 refused, 3 no answer, -1 hudsend did not work (2: no MOST server). */
 static void hud_claim(int on);
+static void set_shown(int shown);
+static void set_song_shown(int shown);
 
 static int probe(const char *message, char *answer, size_t answer_size)
 {
@@ -501,7 +580,7 @@ static int probe(const char *message, char *answer, size_t answer_size)
     int code;
     snprintf(word, sizeof word, "%s", message);
     args[0] = word;
-    code = run_hudsend_out(args, 1, 0, answer, answer_size);
+    code = run_hudsend_out(args, 1, 0, PROBE_TIMEOUT, answer, answer_size);
     if (code == 2)
         code = -1;
     /* hudsend sent the question again with transmission type 4 after a refusal with code 41 (some MINI clusters
@@ -533,6 +612,17 @@ static void use_displays(const char *target)
         unlink(path);
 }
 
+/* The displays may be gone: sent once, whatever comes back. */
+static void send_to_old_target(int count)
+{
+    char *args[PN_MAX_ARGS];
+    int i;
+    for (i = 0; i < count; i++)
+        args[i] = g_args[i];
+    if (count > 0)
+        g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
+}
+
 static void detect_displays(void)
 {
     char answer[256];
@@ -555,24 +645,20 @@ static void detect_displays(void)
         return;
     }
     target = wide ? "6wa" : cluster == 0 && hud == 0 ? "both" : cluster == 0 ? "cluster" : hud == 0 ? "hud" : "";
+    if (strcmp(target, g_target) && g_song_shown) {
+        send_to_old_target(pn_song_args(g_target, 0, g_shown, g_args));
+        set_song_shown(0);
+        if (!g_shown)
+            hud_claim(0);
+    }
     if (strcmp(target, g_target) && g_shown) {
         /* the old target's hint stays where it is until it is hidden there */
-        char *args[PN_MAX_ARGS];
-        int count = pn_hide_args(g_target, g_args), i;
-        for (i = 0; i < count; i++)
-            args[i] = g_args[i];
-        if (count > 0)
-            g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
-        g_shown = 0;
+        send_to_old_target(pn_hide_args(g_target, g_args));
+        set_shown(0);
         hud_claim(0);
     }
     if (g_lanes_shown && strcmp(target, g_target)) {     /* the row stays on the old target until hidden there */
-        char *args[PN_MAX_ARGS];
-        int count = pn_lane_args(g_target, 0, &g_lane_cells, g_args), i;
-        for (i = 0; i < count; i++)
-            args[i] = g_args[i];
-        if (count > 0)
-            g_sink[0] ? send_to_sink(args, count, 0) : run_hudsend(args, count, 0);
+        send_to_old_target(pn_lane_args(g_target, 0, &g_lane_cells, g_args));
         g_lanes_shown = 0;
     }
     use_displays(target);
@@ -729,13 +815,35 @@ static int preview_on(void)
     return strtol(text, 0, 10) > (long)time(0);
 }
 
+/* 1 while a failed send still waits for its next try. The head unit's clock may be set back at any time: a wait
+ * longer than RETRY_S is such a jump and does not count. */
+static int waits_for(long retry_at)
+{
+    long left = retry_at - (long)time(0);
+    return left > 0 && left <= RETRY_S;
+}
+
+/* The state file "shown": a hint is on the displays. A daemon that finds it at its start has to hide that hint. */
+static void set_shown(int shown)
+{
+    char path[200];
+    if (g_shown == shown)
+        return;
+    g_shown = shown;
+    path_in_state(path, sizeof path, "shown");
+    if (shown)
+        write_whole(path, "1\n");
+    else
+        unlink(path);
+}
+
 static void show(const struct pn_hint *wanted)
 {
-    if ((long)time(0) < g_retry_at)
+    if (waits_for(g_retry_at))
         return;
     if (!wanted) {
         if (g_shown && send_args(pn_hide_args(g_target, g_args), "hide")) {
-            g_shown = 0;
+            set_shown(0);
             hud_claim(0);
         }
         return;
@@ -756,8 +864,81 @@ static void show(const struct pn_hint *wanted)
             hud_claim(0);
         return;
     }
-    g_shown = 1;
+    set_shown(1);
     g_shown_hint = *wanted;
+}
+
+/* The state file "shown" says "song" while only the track is up: a daemon that starts after a crash clears both. */
+static void set_song_shown(int shown)
+{
+    char path[200];
+    g_song_shown = shown;
+    if (g_shown)
+        return;                      /* the file is the hint's */
+    path_in_state(path, sizeof path, "shown");
+    if (shown)
+        write_whole(path, "song\n");
+    else
+        unlink(path);
+}
+
+/* Brings the HUD's street line to `text` (0 = none), next to the arrow or alone. */
+static void show_song_text(const char *text)
+{
+    int count;
+    if (waits_for(g_retry_at))
+        return;
+    if (text ? g_song_shown && !strcmp(text, g_song_text) : !g_song_shown)
+        return;
+    count = pn_song_args(g_target, text, g_shown, g_args);
+    if (count <= 0) {                /* no 6WB HUD */
+        g_song_shown = 0;
+        return;
+    }
+    if (text && !g_song_shown && !g_shown) {
+        hud_claim(1);
+        count = pn_song_args(g_target, text, 0, g_args);     /* the tachometer may have kept its rows */
+    }
+    if (!send_args(count, text ? "track" : "track hide")) {
+        if (!g_song_shown && !g_shown)
+            hud_claim(0);
+        return;
+    }
+    snprintf(g_song_text, sizeof g_song_text, "%s", text ? text : "");
+    set_song_shown(text != 0);
+    if (!text && !g_shown)
+        hud_claim(0);
+}
+
+/* A new title goes on the HUD for song_s seconds (the artist may come a moment later). `track` 0: no track, or not
+ * now (switched off, the BMW navigation guides). With street=on the line belongs to the hint while one is shown. */
+static void show_song(const struct pn_track *track, int with_hint)
+{
+    static char title[PN_TITLE_BYTES];
+    static long since = -1;
+    char text[PN_SONG_BYTES];
+    long elapsed;
+    if (!track) {
+        show_song_text(0);
+        return;
+    }
+    if (strcmp(title, track->title)) {
+        snprintf(title, sizeof title, "%s", track->title);
+        since = (long)time(0);
+    }
+    elapsed = (long)time(0) - since;
+    if (with_hint && pn_street) {        /* the arrow brought its street into the line */
+        since = -1;
+        g_song_shown = 0;
+        return;
+    }
+    if (since < 0 || elapsed < 0 || elapsed >= g_song_s) {
+        since = -1;
+        show_song_text(0);
+        return;
+    }
+    pn_song_text(track, elapsed, g_song_s, text, sizeof text);
+    show_song_text(text);
 }
 
 /* Brings the cluster's media list to the wanted track (0 = none); a failed send is tried again after RETRY_S. */
@@ -765,7 +946,7 @@ static void show_track(const struct pn_track *wanted)
 {
     char *args[PN_LIST_ARGS];
     int code, i;
-    if ((long)time(0) < g_media_retry_at)
+    if (waits_for(g_media_retry_at))
         return;
     if (wanted ? g_track_shown && !memcmp(wanted, &g_shown_track, sizeof *wanted) : !g_track_shown)
         return;
@@ -793,7 +974,7 @@ static void show_lanes(const struct pn_lane_set *wanted)
 {
     struct pn_lane_cells cells;
     int count;
-    if ((long)time(0) < g_retry_at)
+    if (waits_for(g_retry_at))
         return;
     if (wanted ? g_lanes_shown && !memcmp(wanted, &g_shown_lanes, sizeof *wanted) : !g_lanes_shown)
         return;
@@ -1043,6 +1224,8 @@ static void write_screen(const struct pn_hint *hint, const struct pn_track *trac
     view.playing_messages = g_session.playing_messages;
     view.media_error = g_media_error;
     view.lanes = lanes;
+    view.lanes_on = state_has("lanes");
+    view.song_on = state_has("song");
     view.note = note;
     view.hook = hook_is_on();
     view.reconnect = g_hook_waiting;
@@ -1278,11 +1461,9 @@ static void on_terminate(int signal_number)
  * A child of its own because a libscreen call that hangs ends the process (pn_screen.h). It ends itself when the
  * daemon that started it is gone. */
 #define WAZE_FRESH_S 3
-#ifdef QNX_TARGET
-#define WAIT_NOHANG QM_WNOHANG
-#else
-#define WAIT_NOHANG WNOHANG
-#endif
+#define WAZE_STUCK_S 15               /* without a reading: over the watchdog of one screen call */
+#define WAZE_STOP_S 2                 /* from the request to end to the kill */
+static long g_waze_alive_at, g_waze_stop_at;
 
 static int cmd_waze(void)
 {
@@ -1369,28 +1550,48 @@ static int spawn_self(char *word)
     return pid < 0 ? 0 : pid;
 }
 
-static void waze_child(int wanted)
+/* Asks the reader to end, then kills it; never waits for it (see ended_within): waze_child collects it later. */
+static void waze_stop(const char *why)
+{
+    long now = (long)time(0);
+    if (!g_waze_stop_at) {
+        g_waze_stop_at = now;
+        log_line("waze: reader %d stops: %s", g_waze_pid, why);
+        kill(g_waze_pid, SIGNAL_TERMINATE);
+    } else if (now - g_waze_stop_at >= WAZE_STOP_S || now < g_waze_stop_at) {
+        kill(g_waze_pid, SIGNAL_KILL);
+    }
+}
+
+/* Starts and stops the reader. 1 while it runs and is wanted: then its picture is the source of the hint. */
+static int waze_child(int wanted)
 {
     static char word[] = "waze";
     static time_t retry_at;
-    if (g_waze_pid && waitpid(g_waze_pid, 0, WAIT_NOHANG) == g_waze_pid) {
+    if (g_waze_pid && ended_within(g_waze_pid, 0, 0)) {
+        char path[200];
         log_line("waze: reader %d ended", g_waze_pid);
+        path_in_state(path, sizeof path, "waze");
+        unlink(path);                            /* a killed one leaves its last reading */
         g_waze_pid = 0;
+        g_waze_stop_at = 0;
     }
-    if (wanted && !g_waze_pid && time(0) >= retry_at) {
+    if (g_waze_pid) {
+        if (g_waze_stop_at || !wanted)
+            waze_stop("not needed");
+        else if ((long)time(0) - g_waze_alive_at > WAZE_STUCK_S)
+            waze_stop("no reading");             /* hangs in a screen call: a new one takes its place */
+    } else if (wanted && (time(0) >= retry_at || retry_at - time(0) > 30)) {
         g_waze_pid = spawn_self(word);
+        g_waze_alive_at = (long)time(0);
         if (g_waze_pid)
             log_line("waze: reader %d started", g_waze_pid);
         else {                                   /* not every turn of the loop: that is a busy head unit */
             log_line("waze: reader did not start (%s), again in 30 s", g_self);
             retry_at = time(0) + 30;
         }
-    } else if (!wanted && g_waze_pid) {
-        kill(g_waze_pid, SIGNAL_TERMINATE);
-        waitpid(g_waze_pid, 0, 0);
-        log_line("waze: reader %d stopped", g_waze_pid);
-        g_waze_pid = 0;
     }
+    return wanted && g_waze_pid;
 }
 
 /* ---- the record of maneuvers without an arrow of their own ---------------------------------------------------- */
@@ -1505,7 +1706,7 @@ static int waze_hint(struct pn_hint *hint, const char **note)
     while (*at == ' ')
         at++;
     n = strcspn(at, " \n");
-    if (hint->arrow < 0 || hint->arrow > PN_UTURN || !n || n >= sizeof hint->distance || at[n] != ' ')
+    if (hint->arrow < 0 || hint->arrow >= PN_ARROW_COUNT || !n || n >= sizeof hint->distance || at[n] != ' ')
         return 0;
     memcpy(hint->distance, at, n);
     at += n + 1;
@@ -1538,15 +1739,20 @@ static int cmd_serve(void)
     write_whole(path, text);
     load_config();
     start_displays();
-    hud_claim(0);                    /* left over from a run that did not end cleanly */
+    hud_claim(0);                    /* left over from a run that did not end cleanly: so is its hint */
+    g_shown = state_has("shown");
+    g_song_shown = g_shown;              /* its line too */
+    g_shown_hint.arrow = -1;             /* which one is not known: no picture is taken for it */
     pn_session_init(&g_session);
     skip_old_stream();
     restore_switch("off", 0);
     restore_switch("media", g_media);
+    restore_switch("lanes", g_lanes);
+    restore_switch("song", g_song);
     signal(SIGNAL_TERMINATE, on_terminate);
     log_line("playnav " PN_VERSION " start: target=%s stale_s=%ld grace_s=%ld wait_s=%ld lanes=%s media=%s "
-             "session_process=%s%s", g_auto ? "auto" : g_target, g_stale_s, g_grace_s, g_wait_s, g_lanes ? "on" : "off",
-             g_media ? "on" : "off", g_session_process[0] ? g_session_process : "-", g_sink[0] ? " (sink)" : "");
+             "session_process=%s%s", g_auto ? "auto" : g_target, g_stale_s, g_grace_s, g_wait_s,
+             state_has("lanes") ? "on" : "off", g_media ? "on" : "off", g_session_process[0] ? g_session_process : "-", g_sink[0] ? " (sink)" : "");
     int hook_follows = -1;               /* the hints switch the hook was last set for */
     int tick = 0;
     static const struct pn_hint sample = { PN_RIGHT, "300", "m", "", 0, 0, 0 };
@@ -1558,6 +1764,7 @@ static int cmd_serve(void)
         const struct pn_hint *wanted;
         const char *note = "";
         int enabled = !state_has("off"), media = state_has("media"), yielding = state_has("yield");
+        int lanes_on = state_has("lanes");
         int have, have_track, have_lanes, stale;
         if (g_hook && enabled != hook_follows) {   /* hook=auto: the hook in while hints are on, out when off */
             char message[300];
@@ -1594,14 +1801,17 @@ static int cmd_serve(void)
             record_unknown(&hint);
         stale = g_stale_s > 0 && g_last_guidance >= 0 && (long)time(0) - g_last_guidance >= g_stale_s;
         wanted = wanted_hint(&hint, have, &note);
-        waze_child(enabled && !yielding && (g_waze == 2 || (g_waze && pn_source_without_guidance(&g_session))));
-        if (g_waze_pid) {                /* the picture is the source: the phone's own hint is not there */
+        if (waze_child(enabled && !yielding
+                       && (g_waze == 2 || (g_waze && pn_source_without_guidance(&g_session))))) {
+            /* the picture is the source: the phone's own hint is not there */
             int read = waze_hint(&hint, &note);
             have = read > 0;
             wanted = have ? &hint : 0;
             stale = 0;
             if (read < 0)
                 note = "Waze: no picture";
+            else
+                g_waze_alive_at = (long)time(0);
         }
         if (yielding)
             note = "BMW nav guides";
@@ -1613,23 +1823,30 @@ static int cmd_serve(void)
             wanted = &sample;
             note = "Sample hint for the settings";
         }
+        have_track = pn_track(&g_session, &track);
+        if (!wanted && g_shown)
+            show_song(0, 1);                 /* the line goes before the arrow; it comes back alone if there is time */
         have_lanes = wanted && pn_lanes(&g_session, &lanes);
-        if (!wanted || !g_lanes)
+        if (!wanted || !lanes_on)
             show_lanes(0);                   /* the row goes before the arrow */
         show(wanted);
-        if (wanted && g_lanes && g_shown)
+        if (wanted && lanes_on && g_shown)
             show_lanes(have_lanes ? &lanes : 0);
-        have_track = pn_track(&g_session, &track);
+        show_song(state_has("song") && enabled && have_track && !yielding ? &track : 0, g_shown);
         show_track(media && enabled && have_track && !(g_stale_s > 0 && g_last_bytes >= 0
                                                        && (long)time(0) - g_last_bytes >= g_stale_s) ? &track : 0);
-        write_screen(wanted ? wanted : have ? &hint : 0, have_track ? &track : 0, enabled, media, have_lanes ? &lanes : 0, note);
+        write_screen(wanted ? wanted : have ? &hint : 0, have_track ? &track : 0, enabled, media,
+                     have_lanes ? &lanes : 0, note);
         usleep(POLL_US);
     }
-    waze_child(0);
     g_retry_at = g_media_retry_at = 0;
     show_lanes(0);
+    show_song(0, 0);
     show(0);
     show_track(0);
+    waze_child(0);                       /* after the hint is gone: the reader may take its time */
+    if (g_waze_pid)
+        wait_or_kill(g_waze_pid, 0, WAZE_STOP_S * 1000);
     nbte_tile_info_clear("PlayNav");
     log_line("stopped");
     return 0;
