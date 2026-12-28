@@ -186,6 +186,10 @@ In the emulator the 6WB answers 0x1F with 221 x 158 (as on a car, F10) and insta
 On some cars instance 2 is hosted by the 6WB itself, so an answer there does not prove HUD hardware: hints to a
 missing HUD go nowhere and cost nothing.
 
+Processor (0.9.1): with nothing to do the daemon looks around every 500 ms instead of its working pace. The owner can
+change or switch this off in `/var/opt/nbte/power.conf` (`playnav.background=full`):
+[background-load.md](https://github.com/nbte-online/nbte-sdk/blob/main/docs/background-load.md).
+
 ## The route on the Navigation card (0.7.0, changed in 0.9.0)
 
 A pad for the Navigation card of the main menu (`LT_Table_ID6L_Not_Pad`), used by Deck's card variant "CarPlay",

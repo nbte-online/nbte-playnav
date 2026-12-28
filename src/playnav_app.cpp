@@ -30,7 +30,7 @@
 #include "pn_arrow_ids.h"
 #include "pn_layout.h"
 
-#define PN_APP_VERSION "0.9.0"
+#define PN_APP_VERSION "0.9.1"
 
 namespace {
 

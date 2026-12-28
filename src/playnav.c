@@ -84,6 +84,7 @@
  * with the hook, "playnav-qnx hook-off" or a restart of the head unit brings the stock state back.
  */
 #include "pn_nav.h"
+#include "nbte_power.h"
 #include "nbte_tileinfo.h"     /* the live line of the tile on App Installer's Home */
 #ifndef QNX_TARGET
 #include <errno.h>              /* stream_lock: host builds have file locks */
@@ -92,11 +93,14 @@
 #include "pn_list.h"
 #include "pn_screen.h"
 
-#define PN_VERSION "0.9.0"
+#define PN_VERSION "0.9.1"
 #define PROCESS_CHECK_S 2
-#define POLL_US 200000
+#define PROCESS_SEARCH_S 4              /* looking through all processes costs more: while there is no session */
+#define POLL_MS 200                  /* one round while a hint or a song is shown, and a while after */
+#define IDLE_MS 500                  /* one round while there is nothing to show */
+#define SETTLE_MS 10000
 #define LAYOUT_DEFAULT "/var/opt/playnav/layout.conf"   /* outside the plugin folder: an update keeps it */
-#define LAYOUT_TICKS 5                                  /* re-read about once a second */
+#define LAYOUT_MS 1000                                  /* re-read this often */
 #define STREAM_LIMIT (256 * 1024)
 #define RETRY_S 3                    /* wait this long after a failed send */
 #define PROBE_TIMEOUT "6"            /* hudsend -t: a display that is waking up takes its time */
@@ -988,34 +992,54 @@ static void show_lanes(const struct pn_lane_set *wanted)
         g_shown_lanes = *wanted;
 }
 
-/* 1 when a process whose program is named `name` runs: <proc>/<pid>/exefile holds its path. A process whose path
- * starts with `skip` does not count (0: every one counts). */
-static int process_runs_except(const char *name, const char *skip)
+/* 1 when this process id runs a program of that name, and not from the folder `skip` */
+static int process_is(const char *pid, const char *name, const char *skip)
 {
     char path[260], exe[260];
+    const char *base;
+    snprintf(path, sizeof path, "%s/%s/exefile", g_proc, pid);
+    if (read_small(path, exe, sizeof exe) <= 0)
+        return 0;
+    trim(exe);
+    base = strrchr(exe, '/');
+    return !strcmp(base ? base + 1 : exe, name) && !(skip && !strncmp(exe, skip, strlen(skip)));
+}
+
+/* 1 when a process whose program is named `name` runs: <proc>/<pid>/exefile holds its path. A process whose path
+ * starts with `skip` does not count (0: every one counts).
+ * pid_out (16 bytes, may be 0): the process id found. */
+static int process_runs_except(const char *name, const char *skip, char *pid_out)
+{
     void *entry;
     DIR *dir = opendir(g_proc);
     int found = 0;
     if (!dir)
         return 0;
     while (!found && (entry = readdir(dir)) != 0) {
-        const char *pid = qm_dirent_name(entry), *base;
+        const char *pid = qm_dirent_name(entry);
         if (pid[0] < '0' || pid[0] > '9')
             continue;
-        snprintf(path, sizeof path, "%s/%s/exefile", g_proc, pid);
-        if (read_small(path, exe, sizeof exe) <= 0)
-            continue;
-        trim(exe);
-        base = strrchr(exe, '/');
-        found = !strcmp(base ? base + 1 : exe, name) && !(skip && !strncmp(exe, skip, strlen(skip)));
+        found = process_is(pid, name, skip);
+        if (found && pid_out)
+            snprintf(pid_out, 16, "%s", pid);
     }
     closedir(dir);
     return found;
 }
 
-static int process_runs(const char *name)
+/* The iAP2 process: the one found last time is asked alone, all are looked through only when it is gone. */
+static int session_runs(void)
 {
-    return process_runs_except(name, 0);
+    static char pid[16];
+    static long searched;
+    long now = (long)time(0);
+    if (pid[0] && process_is(pid, g_session_process, 0))
+        return 1;
+    if (!pid[0] && searched && now >= searched && now - searched < PROCESS_SEARCH_S)
+        return 0;
+    pid[0] = 0;
+    searched = now;
+    return process_runs_except(g_session_process, 0, pid);
 }
 
 /* 1 while the hook went in after the iAP2 process had started without it: hints start from its next start (the
@@ -1044,7 +1068,7 @@ static void watch_session(void)
     if (!g_session_process[0] || now - g_process_checked < PROCESS_CHECK_S)
         return;
     g_process_checked = now;
-    alive = process_runs(g_session_process);
+    alive = session_runs();
     if (g_session_alive && !alive) {
         log_line("%s ended: route forgotten", g_session_process);
         pn_session_init(&g_session);
@@ -1156,7 +1180,7 @@ static void skip_old_stream(void)
 {
     char path[200];
     int fd;
-    if (!g_session_process[0] || process_runs(g_session_process))
+    if (!g_session_process[0] || process_runs_except(g_session_process, 0, 0))
         return;
     path_in_state(path, sizeof path, "stream");
     fd = open(path, O_RDONLY);
@@ -1272,7 +1296,7 @@ static int unhooked_session_runs(void)
     slash = strrchr(copy, '/');
     if (slash)
         slash[1] = 0;                                     /* "<state>/hook/" */
-    return process_runs_except(name ? name + 1 : g_hook_binary, copy);
+    return process_runs_except(name ? name + 1 : g_hook_binary, copy, 0);
 }
 
 /* 1 when the file at the binary's path is a script: ours, or somebody else's wrapper. */
@@ -1754,9 +1778,11 @@ static int cmd_serve(void)
              "session_process=%s%s", g_auto ? "auto" : g_target, g_stale_s, g_grace_s, g_wait_s,
              state_has("lanes") ? "on" : "off", g_media ? "on" : "off", g_session_process[0] ? g_session_process : "-", g_sink[0] ? " (sink)" : "");
     int hook_follows = -1;               /* the hints switch the hook was last set for */
-    int tick = 0;
+    int layout_ms = 0;
+    struct nbte_power power;             /* the pace of this loop; the owner's file can change it */
     static const struct pn_hint sample = { PN_RIGHT, "300", "m", "", 0, 0, 0 };
     reload_layout();
+    nbte_power_init(&power, "playnav", POLL_MS, IDLE_MS, SETTLE_MS);
     while (!g_stop) {
         struct pn_hint hint;
         struct pn_track track;
@@ -1817,7 +1843,7 @@ static int cmd_serve(void)
             note = "BMW nav guides";
         if (!enabled || stale || yielding)
             wanted = 0;
-        if (++tick % LAYOUT_TICKS == 0)
+        if (nbte_power_every(&power, &layout_ms, LAYOUT_MS))
             reload_layout();
         if (!yielding && preview_on()) {
             wanted = &sample;
@@ -1837,7 +1863,7 @@ static int cmd_serve(void)
                                                        && (long)time(0) - g_last_bytes >= g_stale_s) ? &track : 0);
         write_screen(wanted ? wanted : have ? &hint : 0, have_track ? &track : 0, enabled, media,
                      have_lanes ? &lanes : 0, note);
-        usleep(POLL_US);
+        usleep((unsigned)nbte_power_next(&power, wanted || g_shown || g_song_shown || g_waze_pid) * 1000u);
     }
     g_retry_at = g_media_retry_at = 0;
     show_lanes(0);

@@ -1,0 +1,14 @@
+{
+  "name": "PlayNav",
+  "version": "0.9.1",
+  "sha256": "96ab9addb1aed37666d72e4d91ec1ef6715d4413beab4e6ae3284b5fc4e5862b",
+  "bytes": 287239,
+  "files": 10,
+  "released": "2026-12-28",
+  "notes": [
+    "With nothing to do the daemon wakes up less often and writes its state only when it changed; /var/opt/nbte/power.conf changes or switches this off.",
+    "The search for the running CarPlay process takes less processor time."
+  ],
+  "requires": [],
+  "commit": "712665a2f75bdf32ad7c5a457de5335ae174da6d"
+}
